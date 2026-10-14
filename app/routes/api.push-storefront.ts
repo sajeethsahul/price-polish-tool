@@ -5,6 +5,7 @@ import { logActivity } from "../utils/activity.server";
 import { cors, handlePreflight } from "../utils/cors";
 import { withShopifyRetry } from "../utils/shopify-graphql.server";
 import { parseShopifyPrice } from "../utils/price-utils";
+import { recordSuccessfulPriceChange } from "../utils/history-supersession.server";
 import { applyLocaleFromSession, t } from "../utils/i18n";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -367,21 +368,27 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           continue;
         }
 
-        // ✅ Save history ONLY on success
-        await prisma.priceHistory.create({
-          data: {
-            shop,
-            campaignId: effectiveCampaignId,
-            productId: item.productId,
-            variantId: item.variantId,
-            oldPrice: item.originalPrice,
-            oldCompareAtPrice: (item as any).compareAtPrice
-              ? parseShopifyPrice((item as any).compareAtPrice)
-              : null,
-            newPrice: item.stagedPrice,
-            isManual: manualVariantIdSet.has(normalizeId(item.variantId)),
-            batchId,
-          },
+        // ✅ Save history ONLY on success — and atomically take ownership of
+        // this variant away from any older row that is still effective.
+        //
+        // `completedAt` is the instant Shopify confirmed the mutation. It is
+        // the ordering key for supersession: a slower scheduled publish that
+        // only completes later must win over this one, even if its scheduled
+        // job row was created first.
+        const mutationCompletedAt = new Date();
+        await recordSuccessfulPriceChange({
+          shop,
+          campaignId: effectiveCampaignId ?? null,
+          productId: item.productId,
+          variantId: item.variantId,
+          oldPrice: item.originalPrice,
+          oldCompareAtPrice: (item as any).compareAtPrice
+            ? parseShopifyPrice((item as any).compareAtPrice)
+            : null,
+          newPrice: item.stagedPrice,
+          isManual: manualVariantIdSet.has(normalizeId(item.variantId)),
+          batchId,
+          completedAt: mutationCompletedAt,
         });
 
         if (!historyLineageLogged) {

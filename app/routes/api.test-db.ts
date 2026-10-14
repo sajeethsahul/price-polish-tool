@@ -1,7 +1,7 @@
 import { type LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 
-export const loader = async ({ request }: LoaderFunctionArgs) => {
+export const loader = async (_args: LoaderFunctionArgs) => {
   try {
     // 🔍 Diagnostic Query
     const result = await prisma.$queryRaw`SELECT 1`;

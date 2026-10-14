@@ -1,4 +1,4 @@
-import type { PricingPreviewItem, ScheduledProductSnapshot } from "../types/pricing";
+import type { ScheduledProductSnapshot } from "../types/pricing";
 import type { CampaignConflict, CampaignConflictCampaign, CampaignConflictSeverity, CampaignConflictType } from "../types/pricing";
 
 export type ScheduledJobLike = {
@@ -60,10 +60,6 @@ function buildScopeFromItems(items: Array<{ productId?: string | null; variantId
   }
 
   return { productIds, variantIds };
-}
-
-function buildScopeFromPreviewItems(items: PricingPreviewItem[]) {
-  return buildScopeFromItems(items.map((item) => ({ productId: item.productId, variantId: item.variantId })));
 }
 
 function buildScopeFromScheduledProducts(items: ScheduledProductSnapshot[] | null | undefined) {

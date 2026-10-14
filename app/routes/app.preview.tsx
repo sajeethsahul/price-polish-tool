@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useOutletContext, useSearchParams } from "react-router";
 import type { PricingPreviewItem } from "../types/pricing";
 import { useAppFetch } from "../utils/fetch";
@@ -21,8 +21,6 @@ import {
   Text,
   TextField,
 } from "@shopify/polaris";
-
-const PREVIEW_SAMPLE_SIZE = 30;
 
 type PriceMovement = {
   oldPrice: number;
@@ -131,8 +129,9 @@ export default function PreviewPage() {
         if (!active) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!active) return;
-        setIsLoading(false);
+        if (active) {
+          setIsLoading(false);
+        }
       }
     })();
 
@@ -151,7 +150,7 @@ export default function PreviewPage() {
     let decreaseCount = 0;
     let unchangedCount = 0;
     for (const p of previews) {
-      const { isIncrease, isDecrease, isUnchanged } = getPriceMovement(p);
+      const { isIncrease, isDecrease } = getPriceMovement(p);
       if (isIncrease) increaseCount += 1;
       else if (isDecrease) decreaseCount += 1;
       else unchangedCount += 1;

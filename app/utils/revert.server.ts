@@ -1,5 +1,12 @@
 import prisma from "../db.server";
 import { parseShopifyPrice } from "./price-utils";
+import {
+  canonicalVariantId,
+  collectVariantIdForms,
+  resolveEffectiveOwnerByVariant,
+  resolveHistoryProtection,
+  type HistoryOwnershipRow,
+} from "./history-ownership";
 
 export type HistoryRecord = {
   id: string;
@@ -8,6 +15,9 @@ export type HistoryRecord = {
   newPrice?: number | null;
   productId?: string | null;
   oldCompareAtPrice?: number | null;
+  createdAt?: Date;
+  completedAt?: Date | null;
+  supersededByHistoryId?: string | null;
 };
 
 export type RevertResultRow = {
@@ -16,6 +26,8 @@ export type RevertResultRow = {
   success: boolean;
   error?: string;
   unrecoverableReason?: string;
+  /** True when the row was shielded because a newer change owns the variant. */
+  superseded?: boolean;
 };
 
 export type RevertCampaignPricesOptions = {
@@ -34,16 +46,55 @@ export type RevertCampaignPricesResult = {
   total: number;
   failedCount: number;
   unrecoverableCount: number;
+  /**
+   * Rows that were NOT reverted because a newer successful price change owns
+   * the variant. Reported separately so no caller can present a superseded
+   * revert as a clean success (or as a plain failure).
+   */
+  supersededCount: number;
   results: RevertResultRow[];
   message: string | null;
 };
 
+export type RestoreDecision = {
+  action: "restore" | "skip" | "flag" | "protect";
+  reason?: string;
+};
+
+export type SupersessionCheck = {
+  isSuperseded: boolean;
+  supersededByHistoryId?: string | null;
+  reason?: string;
+};
+
+/**
+ * Decides what to do with one history row during a revert.
+ *
+ * PRECEDENCE — the ownership check runs FIRST, before any price comparison.
+ * A row that no longer owns the variant must never be "restored" merely because
+ * the live price happens to equal the price it once wrote: that coincidental
+ * numeric match is exactly the data-integrity bug this exists to stop.
+ *
+ * The live-price drift check below stays in place as an additional, parallel
+ * safety net for rows that ARE still the effective owner.
+ */
 export function decideRestore(
   oldPrice: number,
   campaignPrice: number | null,
   currentPrice: number,
-): { action: "restore" | "skip" | "flag"; reason?: string } {
+  supersession?: SupersessionCheck,
+): RestoreDecision {
   const tolerance = 0.01;
+
+  // Ownership gate: a superseded row is protected, never restored.
+  if (supersession?.isSuperseded) {
+    return {
+      action: "protect",
+      reason:
+        supersession.reason ??
+        "Superseded by a newer price change for this variant. Revert skipped.",
+    };
+  }
 
   // If we don't know what campaign wrote, fall back safely
   if (campaignPrice === null) {
@@ -179,6 +230,22 @@ export async function revertCampaignPrices({
     throw new Error("No campaignId or batchId provided");
   }
 
+  // Distinction between retry selection and explicit revert fetch (fixed in
+  // Task 3 after stamping superseded at publish time broke Scenarios 3/4b):
+  //
+  //  * "reverted" / "unrecoverable" are excluded from the initial fetch — a
+  //    revert for them is truly terminal, there is nothing to report.
+  //  * "superseded" rows MUST still be fetched: when a merchant explicitly
+  //    reverts a campaign whose rows were superseded at publish time, the
+  //    attempt must surface in the results as blocked (superseded: true) —
+  //    NOT be silently dropped from the batch. The ownership gate below
+  //    flags them; they are never mutated.
+  //
+  // Scenario 8's requirement is untouched: retryFailedOnly still selects
+  // only revertStatus === "failed", so bulk retries can never auto-pick up
+  // superseded rows.
+  const NOT_REVERTABLE_STATUSES = ["reverted", "unrecoverable"];
+
   const useCampaignPath = Boolean(campaignId);
   const historyWhere = useCampaignPath
     ? {
@@ -189,7 +256,7 @@ export async function revertCampaignPrices({
           : {
               OR: [
                 { revertStatus: null },
-                { revertStatus: { notIn: ["reverted", "unrecoverable"] } },
+                { revertStatus: { notIn: NOT_REVERTABLE_STATUSES } },
               ],
             }),
       }
@@ -200,7 +267,7 @@ export async function revertCampaignPrices({
           : {
               OR: [
                 { revertStatus: null },
-                { revertStatus: { notIn: ["reverted", "unrecoverable"] } },
+                { revertStatus: { notIn: NOT_REVERTABLE_STATUSES } },
               ],
             }),
       };
@@ -216,6 +283,9 @@ export async function revertCampaignPrices({
       newPrice: true,
       productId: true,
       oldCompareAtPrice: true,
+      createdAt: true,
+      completedAt: true,
+      supersededByHistoryId: true,
     },
   });
 
@@ -236,6 +306,7 @@ export async function revertCampaignPrices({
         total: 0,
         failedCount: 0,
         unrecoverableCount,
+        supersededCount: 0,
         message:
           unrecoverableCount > 0
             ? "This campaign can no longer be reverted."
@@ -246,6 +317,44 @@ export async function revertCampaignPrices({
 
     throw new Error(useCampaignPath ? "No history found for this campaign" : "No history found for this batch");
   }
+
+  // ── Ownership resolution (Task 2) ──────────────────────────────────────────
+  // A row may only be reverted while it is still the EFFECTIVE owner of its
+  // variant's price. Siblings are looked up for the whole SHOP, not just this
+  // campaign, because the change that took ownership away normally comes from a
+  // different campaign, a scheduled job or a manual apply.
+  //
+  // Legacy rows have supersededByHistoryId = NULL, so NULL is never trusted as
+  // proof of ownership: a row whose variant has a newer completed sibling is
+  // protected at read time. That is the "do not blindly trust null" approach —
+  // no retroactive backfill rewrites historical rows.
+  //
+  // The query is scoped to the exact variants this revert touches, so it stays
+  // bounded by the size of the campaign.
+  const ownedVariantIdForms = collectVariantIdForms(
+    history.map((record) => record.variantId)
+  );
+  const siblingRows = ownedVariantIdForms.length
+    ? await prisma.priceHistory.findMany({
+        where: { shop, variantId: { in: ownedVariantIdForms } },
+        select: {
+          id: true,
+          variantId: true,
+          createdAt: true,
+          completedAt: true,
+          supersededByHistoryId: true,
+        },
+      })
+    : [];
+
+  const ownershipRows: HistoryOwnershipRow[] = siblingRows.map((row) => ({
+    id: row.id,
+    variantId: canonicalVariantId(row.variantId),
+    createdAt: row.createdAt,
+    completedAt: row.completedAt,
+    supersededByHistoryId: row.supersededByHistoryId,
+  }));
+  const effectiveOwnerByVariant = resolveEffectiveOwnerByVariant(ownershipRows);
 
   // Pre-fetch live Shopify prices for drift detection and compareAtPrice restore
   const uniqueVariantGids = Array.from(
@@ -275,27 +384,80 @@ export async function revertCampaignPrices({
     const variantGid = toVariantGid(record.variantId);
     const liveVariant = livePricesMap.get(variantGid);
 
-    let currentPrice: number;
-    let fallbackToLevel1 = false;
-
-    if (!liveVariant || Number.isNaN(liveVariant.price)) {
-      console.warn(
-        `[REVERT] ⚠️ Live price not found for variant ${record.variantId} (${variantGid}), falling back to Level 1 restore behavior`
-      );
-      fallbackToLevel1 = true;
-      currentPrice = record.oldPrice;
-    } else {
-      currentPrice = liveVariant.price;
-    }
-
     const campaignPrice =
       record.newPrice != null && Number.isFinite(record.newPrice)
         ? Number(record.newPrice)
         : null;
 
-    const decision = fallbackToLevel1
-      ? { action: "restore" as const, reason: "live_price_fetch_fallback" }
-      : decideRestore(record.oldPrice, campaignPrice, currentPrice);
+    // ── Ownership gate (Task 2) — runs FIRST ────────────────────────────────
+    // Ownership is a structural fact about the ledger, so it is evaluated
+    // before anything Shopify returns. A superseded row is flagged, never
+    // price-compared, so a coincidental numeric match can no longer trigger a
+    // restore that overwrites a later operation's price.
+    const protection = resolveHistoryProtection(
+      {
+        id: record.id,
+        variantId: canonicalVariantId(record.variantId),
+        createdAt: record.createdAt ?? new Date(0),
+        completedAt: record.completedAt ?? null,
+        supersededByHistoryId: record.supersededByHistoryId ?? null,
+      },
+      effectiveOwnerByVariant.get(canonicalVariantId(record.variantId))
+    );
+
+    if (protection.protected) {
+      // Number.NaN is never inspected: decideRestore returns "protect" from the
+      // supersession branch before any price comparison happens.
+      const decision = decideRestore(record.oldPrice, campaignPrice, Number.NaN, {
+        isSuperseded: true,
+        supersededByHistoryId: protection.supersededByHistoryId,
+        reason: protection.reason,
+      });
+
+      console.warn("[REVERT] 🛡️ superseded row protected — no price change", {
+        variantId: record.variantId,
+        historyId: record.id,
+        supersededByHistoryId: protection.supersededByHistoryId,
+        kind: protection.kind,
+      });
+
+      results.push({
+        id: record.id,
+        variantId: record.variantId,
+        success: false,
+        superseded: true,
+        error: decision.reason,
+      });
+      continue;
+    }
+
+    // SAFETY HOTFIX (Task 1): if the live Shopify price cannot be fetched for a
+    // variant, we MUST NOT blindly restore oldPrice. Previously the code fell
+    // back to `currentPrice = record.oldPrice` and force-restored, which could
+    // overwrite a newer change (e.g. a newer campaign's revert target) on a
+    // transient API failure. Now the row is skipped and flagged instead.
+    const liveFetchFailed = !liveVariant || Number.isNaN(liveVariant.price);
+
+    if (liveFetchFailed) {
+      const skipReason =
+        "Live price could not be fetched from Shopify. Revert skipped for this variant for safety — manual review required.";
+      console.warn(
+        `[REVERT] ⚠️ Live price not available for variant ${record.variantId} (${variantGid}) — skipping revert (no blind restore)`
+      );
+      results.push({
+        id: record.id,
+        variantId: record.variantId,
+        success: false,
+        error: skipReason,
+      });
+      continue;
+    }
+
+    const currentPrice = liveVariant.price;
+
+    // Live-price drift check — the parallel safety net for rows that are still
+    // the effective owner (ownership was already resolved above).
+    const decision = decideRestore(record.oldPrice, campaignPrice, currentPrice);
 
     console.log("[REVERT] variant decision", {
       variantId: record.variantId,
@@ -303,7 +465,7 @@ export async function revertCampaignPrices({
       reason: decision.reason,
       oldPrice: record.oldPrice,
       campaignPrice,
-      currentPrice: fallbackToLevel1 ? null : currentPrice,
+      currentPrice,
     });
 
     if (decision.action === "skip") {
@@ -417,8 +579,12 @@ export async function revertCampaignPrices({
   }
 
   const successCount = results.filter((row) => row.success).length;
-  const failCount = results.length - successCount;
   const successfulHistoryIds = results.filter((row) => row.success).map((row) => row.id);
+  const supersededResults = results.filter((row) => row.superseded === true);
+  const supersededHistoryIds = supersededResults.map((row) => row.id);
+  // Failures exclude protected rows — a superseded row neither succeeded nor
+  // failed, and conflating the two is what let the ledger lie.
+  const failCount = results.length - successCount - supersededHistoryIds.length;
   const unrecoverableByHistoryId = new Map<string, string>();
   for (const row of results) {
     if (row.unrecoverableReason) {
@@ -427,7 +593,10 @@ export async function revertCampaignPrices({
   }
   const unrecoverableHistoryIds = [...unrecoverableByHistoryId.keys()];
   const failedResults = results.filter(
-    (row) => !row.success && !unrecoverableByHistoryId.has(row.id)
+    (row) =>
+      !row.success &&
+      row.superseded !== true &&
+      !unrecoverableByHistoryId.has(row.id)
   );
   const failedHistoryIds = failedResults.map((row) => row.id);
 
@@ -460,6 +629,28 @@ export async function revertCampaignPrices({
     }
   }
 
+  if (supersededHistoryIds.length > 0) {
+    // The revert was BLOCKED because a newer change owns the variant. That is
+    // a distinct, honest ledger state — never a success and never a plain
+    // failure — so "Reverted: 1 / Failed: 0" can no longer be shown for it.
+    const reasonByHistoryId = new Map(
+      supersededResults.map((row) => [
+        row.id,
+        row.error ?? "Superseded by a newer price change for this variant.",
+      ])
+    );
+    for (const historyId of supersededHistoryIds) {
+      await prisma.priceHistory.update({
+        where: { id: historyId },
+        data: {
+          revertStatus: "superseded",
+          revertFailureReason: reasonByHistoryId.get(historyId) ?? null,
+          revertedAt: null,
+        },
+      });
+    }
+  }
+
   for (const historyId of unrecoverableHistoryIds) {
     const reason = unrecoverableByHistoryId.get(historyId) ?? "Shopify resource not found";
     try {
@@ -480,11 +671,17 @@ export async function revertCampaignPrices({
     }
   }
 
-  if (campaignId && (successCount > 0 || unrecoverableHistoryIds.length > 0 || failedHistoryIds.length > 0)) {
+  if (
+    campaignId &&
+    (successCount > 0 ||
+      unrecoverableHistoryIds.length > 0 ||
+      failedHistoryIds.length > 0 ||
+      supersededHistoryIds.length > 0)
+  ) {
     const nextCampaignStatus =
       unrecoverableHistoryIds.length > 0 && failedHistoryIds.length === 0 && successCount === 0
         ? "unrecoverable"
-        : failCount > 0
+        : failCount > 0 || supersededHistoryIds.length > 0
           ? "partial"
           : successCampaignStatus;
 
@@ -501,6 +698,7 @@ export async function revertCampaignPrices({
     total: history.length,
     failedCount: failedHistoryIds.length,
     unrecoverableCount: unrecoverableHistoryIds.length,
+    supersededCount: supersededHistoryIds.length,
     results,
     message:
       successCount > 0 && unrecoverableHistoryIds.length > 0

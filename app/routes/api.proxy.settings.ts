@@ -84,10 +84,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   }
 
   // ================= VALIDATION =================
-      if (!shop) {
-      const shop = url.searchParams.get("shop");
-
-        console.warn("[PROXY] Missing shop param — returning safe empty response");
+  if (!shop) {
+    console.warn("[PROXY] Missing shop param — returning safe empty response");
 
         return new Response(JSON.stringify({
           markup: 0,

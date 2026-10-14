@@ -37,7 +37,6 @@ function getPrimaryLabel(code: BillingBlockModalCode): string {
 function getSecondaryLabel(_code: BillingBlockModalCode): string {
   return t("billing.continueBrowsing");
 }
-
 function handlePrimaryAction(params: {
   code: BillingBlockModalCode;
   shop: string;

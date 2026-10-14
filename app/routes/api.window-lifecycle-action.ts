@@ -199,7 +199,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     restoreResult.terminal ||
     (restoreResult.success &&
       restoreResult.failedCount === 0 &&
-      restoreResult.unrecoverableCount === 0);
+      restoreResult.unrecoverableCount === 0 &&
+      // Rows shielded by supersession were NOT restored, so a window that had
+      // any of them must not be reported as cleanly restored.
+      restoreResult.supersededCount === 0);
 
   await prisma.$transaction([
     (prisma.scheduledJob as any).updateMany({
@@ -228,6 +231,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           restoredCount: restoreResult.restoredCount,
           failedCount: restoreResult.failedCount,
           unrecoverableCount: restoreResult.unrecoverableCount,
+          supersededCount: restoreResult.supersededCount,
         },
       },
     }),
@@ -239,6 +243,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     restoredCount: restoreResult.restoredCount,
     failedCount: restoreResult.failedCount,
     unrecoverableCount: restoreResult.unrecoverableCount,
+    supersededCount: restoreResult.supersededCount,
     message: restoredCleanly
       ? t("server.windowRestored")
       : t("server.windowPartialRestore"),

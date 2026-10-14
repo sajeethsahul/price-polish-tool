@@ -169,7 +169,7 @@ export function ErrorBoundary() {
   }
 
   return (
-    <html>
+    <html lang="en">
       <body>
         <h1>{t("common.error.appError")}</h1>
         <p>{message}</p>

@@ -408,7 +408,7 @@ export default function AppLayout() {
   if (!apiKey || !host) return AppContent;
 
   return (
-    // @ts-expect-error
+    // @ts-expect-error embedded prop missing from this provider's types
     <ShopifyAppProvider apiKey={apiKey} host={host} embedded>
       {AppContent}
     </ShopifyAppProvider>

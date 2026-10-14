@@ -95,10 +95,24 @@ model PriceHistory {
   revertedAt          DateTime?
   productId           String?
   revertFailureReason String?
+  // Task 2 ownership tracking: when a newer successful app-driven mutation
+  // replaces the effective price for this shop+variant, the NEW row's id is
+  // written into THIS row's supersededByHistoryId. NULL means "no newer
+  // successful app-driven mutation exists after this row" — i.e. this row is
+  // (or may still be) the effective change for the variant.
+  supersededByHistoryId String?
+  // Task 2: the instant the Shopify mutation actually succeeded. Supersession
+  // is ordered by this value (falling back to createdAt for legacy rows), never
+  // by row-creation time or by scheduled-job creation time. Nullable so rows
+  // written before this column existed stay valid.
+  completedAt           DateTime?
 
   @@index([shop, campaignId])
   @@index([shop, batchId])
   @@index([campaignId])
+  @@index([shop, variantId])
+  @@index([shop, variantId, completedAt])
+  @@index([supersededByHistoryId])
 }
 
 model ActivityLog {

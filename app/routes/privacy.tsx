@@ -116,7 +116,7 @@ export default function PrivacyPolicy() {
           {/* Section 1 */}
           <h2 style={sectionHeadingStyle}>1. Introduction</h2>
           <p style={paragraphStyle}>
-            Price Polish ("the App") is built and maintained by Price Polish
+            Price Polish (&quot;the App&quot;) is built and maintained by Price Polish
             (contact:{" "}
             <a
               href="mailto:pricepolish.support@gmail.com"
@@ -262,11 +262,11 @@ export default function PrivacyPolicy() {
           <p style={paragraphStyle}>
             Price Polish does not set cookies directly. Shopify may use cookies
             as part of the embedded app authentication process, governed by
-            Shopify's own Privacy Policy.
+            Shopify&apos;s own Privacy Policy.
           </p>
 
           {/* Section 9 */}
-          <h2 style={sectionHeadingStyle}>9. Children's Privacy</h2>
+          <h2 style={sectionHeadingStyle}>9. Children&apos;s Privacy</h2>
           <p style={paragraphStyle}>
             Price Polish is a business tool for Shopify merchants. We do not
             knowingly collect data from individuals under 18 years of age.

@@ -32,7 +32,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
     try {
         const [
-            logs,
+            _logs,
             appState,
             stagedPendingCount,
             latestVariantRows,

@@ -57,6 +57,7 @@ interface CampaignHistoryItem {
   unrecoverableReason: string | null;
   revertedCount: number;
   failedCount: number;
+  supersededCount?: number;
   unrecoverableCount: number;
   totalTrackedCount: number;
   runtimeStatus?: string;
@@ -88,6 +89,7 @@ interface CampaignRevertPreviewData {
   rows: CampaignRevertPreviewRow[];
   revertedCount?: number;
   failedCount?: number;
+  supersededCount?: number;
   unrecoverableCount?: number;
   totalTrackedCount?: number;
   missingHistoricalRevertedFromCount?: number;
@@ -779,6 +781,7 @@ export default function CampaignHistoryPage() {
     if (normalized === "reverted") return "success" as const;
     if (normalized === "failed") return "warning" as const;
     if (normalized === "unrecoverable") return "critical" as const;
+    if (normalized === "superseded") return "info" as const;
     return "attention" as const;
   }, []);
 
@@ -787,6 +790,7 @@ export default function CampaignHistoryPage() {
     if (normalized === "reverted") return t("common.status.reverted");
     if (normalized === "failed") return t("common.status.failed");
     if (normalized === "unrecoverable") return t("common.status.unrecoverable");
+    if (normalized === "superseded") return t("common.status.superseded");
     if (normalized === "scheduled") return t("common.status.scheduled");
     if (normalized === "actual") return t("common.status.actual");
     return t("common.status.pending");
@@ -1570,11 +1574,21 @@ export default function CampaignHistoryPage() {
                                 <InlineStack gap="150" wrap>
                                   <Badge tone="success">{`${t("campaignHistory.campaignDetail.revertedBadgePrefix")} ${campaign.revertedCount ?? 0}`}</Badge>
                                   <Badge tone="warning">{`${t("campaignHistory.campaignDetail.failedBadgePrefix")} ${campaign.failedCount ?? 0}`}</Badge>
+                                  {(campaign.supersededCount ?? 0) > 0 && (
+                                    <Badge tone="info">{`${t("common.status.protectedBadge")} ${campaign.supersededCount}`}</Badge>
+                                  )}
                                 </InlineStack>
                                 <InlineStack gap="150" wrap>
                                   <Badge tone="critical">{`${t("campaignHistory.campaignDetail.unrecoverableBadgePrefix")} ${campaign.unrecoverableCount ?? 0}`}</Badge>
                                   <Badge tone="info">{`${t("campaignHistory.list.trackedBadgePrefix")} ${campaign.totalTrackedCount ?? 0}`}</Badge>
                                 </InlineStack>
+                                {campaign.status === "partial" && (
+                                  <Text as="p" variant="bodySm" tone="subdued">
+                                    {(campaign.supersededCount ?? 0) > 0 && (campaign.failedCount ?? 0) === 0
+                                      ? t("common.status.partialProtectionNotice")
+                                      : t("common.status.partialFailureNotice")}
+                                  </Text>
+                                )}
                               </BlockStack>
                             </Box>
                             {campaign.unrecoverableReason && (
@@ -1873,8 +1887,18 @@ export default function CampaignHistoryPage() {
                     <InlineStack gap="200" wrap>
                       <Badge tone="success">{`${t("campaignHistory.campaignDetail.revertedBadgePrefix")} ${campaignDetail.revertedCount ?? 0}`}</Badge>
                       <Badge tone="warning">{`${t("campaignHistory.campaignDetail.failedBadgePrefix")} ${campaignDetail.failedCount ?? 0}`}</Badge>
+                      {(campaignDetail.supersededCount ?? 0) > 0 && (
+                        <Badge tone="info">{`${t("common.status.protectedBadge")} ${campaignDetail.supersededCount}`}</Badge>
+                      )}
                       <Badge tone="critical">{`${t("campaignHistory.campaignDetail.unrecoverableBadgePrefix")} ${campaignDetail.unrecoverableCount ?? 0}`}</Badge>
                     </InlineStack>
+                    {selectedCampaignForDetail?.status === "partial" && (
+                      <Text as="p" variant="bodySm" tone="subdued">
+                        {(campaignDetail.supersededCount ?? 0) > 0 && (campaignDetail.failedCount ?? 0) === 0
+                          ? t("common.status.partialProtectionNotice")
+                          : t("common.status.partialFailureNotice")}
+                      </Text>
+                    )}
                   </BlockStack>
                 )}
 
@@ -2008,6 +2032,11 @@ export default function CampaignHistoryPage() {
                                   {subtitle && (
                                     <Text as="p" variant="bodySm" tone="subdued">
                                       {subtitle}
+                                    </Text>
+                                  )}
+                                  {row.status === "superseded" && (
+                                    <Text as="p" variant="bodySm" tone="subdued">
+                                      {t("common.status.protectedDescription")}
                                     </Text>
                                   )}
                                 </div>

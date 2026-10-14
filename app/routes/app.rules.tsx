@@ -33,7 +33,7 @@ import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import { calculatePrice } from "../utils/pricing";
-import { formatMoney, getCurrencySymbol, ZERO_DECIMAL_CURRENCIES } from "../utils/format";
+import { formatMoney, ZERO_DECIMAL_CURRENCIES } from "../utils/format";
 import { requireActiveBilling } from "../utils/billing-protection.server";
 import { BillingBlockModal, type BillingBlockModalCode } from "../components/BillingBlockModal";
 import { DiscardChangesModal } from "../components/DiscardChangesModal";
@@ -652,7 +652,7 @@ function RulesContent({ loaderData, actionData, currencyCode, shop, host }: any)
 
                                 <div
                                     role="region"
-                                    tabIndex={0}
+                                    tabIndex={-1}
                                     aria-label={t("pricing.labels.recentChanges")}
                                     style={{
                                         maxHeight: 360,
