@@ -218,6 +218,24 @@ function toVariantGid(variantId: string) {
     : `gid://shopify/ProductVariant/${variantId}`;
 }
 
+/**
+ * TEST HOOK (Stage 4 interleaving test): invoked exactly once per revert row
+ * that reaches the Shopify write, AFTER the ownership gate and BEFORE the
+ * mutation. No-op in production (default null). Exists so tests can pause
+ * the revert here and interleave a publish, forcing the
+ * ownership-check-vs-write race. Must never be set by application code.
+ */
+export type RevertBeforeWriteHook = (record: {
+  id: string;
+  variantId: string;
+}) => Promise<void> | void;
+let revertBeforeWriteHook: RevertBeforeWriteHook | null = null;
+export function setRevertBeforeWriteHook(
+  hook: RevertBeforeWriteHook | null,
+): void {
+  revertBeforeWriteHook = hook;
+}
+
 export async function revertCampaignPrices({
   admin,
   shop,
@@ -538,6 +556,9 @@ export async function revertCampaignPrices({
       if (hasOldCompareAtPrice) {
         variantInput.compareAtPrice = Number(record.oldCompareAtPrice).toFixed(2);
       }
+
+      // TEST HOOK: between ownership check and Shopify write (no-op in prod)
+      await revertBeforeWriteHook?.(record);
 
       const response = await admin.graphql(mutation, {
         variables: {
