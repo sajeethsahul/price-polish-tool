@@ -44,8 +44,16 @@ mkdirSync(outDir, { recursive: true });
 const revertModulePath = path.join(outDir, "revert.server.mjs");
 
 let revertCampaignPrices;
+let setRevertBeforeWriteHook;
+let workerModule;
+let retryFailedAction;
 try {
   const { build } = await import("esbuild");
+  const { viteImportMetaGlob } = await import(
+    pathToFileURL(path.join(outDir, "..", "esbuild-vite-glob.mjs")).href
+  );
+  const globPlugin = viteImportMetaGlob(rootDir);
+
   await build({
     entryPoints: [path.join(rootDir, "app", "utils", "revert.server.ts")],
     bundle: true,
@@ -54,10 +62,15 @@ try {
     outfile: revertModulePath,
     external: ["@prisma/client", "prisma"],
     logLevel: "silent",
+    // i18n.ts (pulled in via shopify.server) uses the Vite-only
+    // import.meta.glob; esbuild needs it replaced at build time.
+    plugins: [globPlugin],
   });
-  ({ revertCampaignPrices } = await import(pathToFileURL(revertModulePath).href));
+  ({ revertCampaignPrices, setRevertBeforeWriteHook } = await import(
+    pathToFileURL(revertModulePath).href
+  ));
 
-  // Bundle the supersession helper too (used by scenario 4).
+  // Bundle the supersession helper too (used by scenarios 4/4b/14).
   const supersessionModulePath = path.join(outDir, "history-supersession.server.mjs");
   await build({
     entryPoints: [path.join(rootDir, "app", "utils", "history-supersession.server.ts")],
@@ -67,7 +80,114 @@ try {
     outfile: supersessionModulePath,
     external: ["@prisma/client", "prisma"],
     logLevel: "silent",
+    plugins: [globPlugin],
   });
+
+  // Bundle the worker so S10-S14 can drive the REAL expiry handler
+  // (processExpiredWindow) instead of a hand-rolled approximation.
+  // stubs: shopify.server (unauthenticated.admin) is replaced by a test seam.
+  const workerModulePath = path.join(outDir, "worker.server.mjs");
+  await build({
+    entryPoints: [path.join(rootDir, "app", "utils", "worker.server.ts")],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    outfile: workerModulePath,
+    external: ["@prisma/client", "prisma"],
+    logLevel: "silent",
+    plugins: [
+      globPlugin,
+      {
+        name: "stub-shopify-server",
+        setup(b) {
+          // Replace the Shopify auth module with a controllable test seam so
+          // the worker's `unauthenticated.admin(shop)` returns our mock admin.
+          b.onResolve({ filter: /shopify\.server$/ }, () => ({
+            path: "shopify-server-stub",
+            namespace: "test-stub",
+          }));
+          b.onLoad(
+            { filter: /.*/, namespace: "test-stub" },
+            () => ({
+              contents: `
+export const __stubState = { admin: null, shop: null };
+export function __setStubAdmin(a) {
+  __stubState.admin = a;
+  if (typeof globalThis !== "undefined") {
+    globalThis.__pricePolishSetStubAdmin = __setStubAdmin;
+    globalThis.__pricePolishWorkerStubState = __stubState;
+  }
+}
+if (typeof globalThis !== "undefined") {
+  globalThis.__pricePolishSetStubAdmin = __setStubAdmin;
+  globalThis.__pricePolishWorkerStubState = __stubState;
+}
+export const unauthenticated = {
+  admin: async () => ({ admin: __stubState.admin }),
+};
+export const authenticate = { admin: async () => ({ session: { shop: __stubState.shop }, admin: __stubState.admin }) };
+export default {};
+`,
+              loader: "js",
+            }),
+          );
+        },
+      },
+    ],
+  });
+  workerModule = await import(pathToFileURL(workerModulePath).href);
+
+  // Bundle the legacy retry-failed ROUTE so S9 can invoke its action at the
+  // ENDPOINT layer. authenticate.admin is stubbed at the module boundary.
+  const retryFailedModulePath = path.join(outDir, "api.retry-failed.mjs");
+  await build({
+    entryPoints: [path.join(rootDir, "app", "routes", "api.retry-failed.ts")],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    outfile: retryFailedModulePath,
+    external: ["@prisma/client", "prisma", "react-router"],
+    logLevel: "silent",
+    plugins: [
+      globPlugin,
+      {
+        name: "stub-shopify-server-for-route",
+        setup(b) {
+          b.onResolve({ filter: /shopify\.server$/ }, () => ({
+            path: "shopify-server-route-stub",
+            namespace: "route-stub",
+          }));
+          b.onLoad(
+            { filter: /.*/, namespace: "route-stub" },
+            () => ({
+              contents: `
+export const __routeAuth = { admin: null, shop: null };
+export function __setRouteAuth(admin, shop) {
+  __routeAuth.admin = admin;
+  __routeAuth.shop = shop;
+  if (typeof globalThis !== "undefined") {
+    globalThis.__pricePolishSetRouteAuth = __setRouteAuth;
+    globalThis.__pricePolishRouteAuthState = __routeAuth;
+  }
+}
+if (typeof globalThis !== "undefined") {
+  globalThis.__pricePolishSetRouteAuth = __setRouteAuth;
+  globalThis.__pricePolishRouteAuthState = __routeAuth;
+}
+export const authenticate = {
+  admin: async () => ({ session: { shop: __routeAuth.shop }, admin: __routeAuth.admin }),
+};
+export const unauthenticated = { admin: async () => ({ admin: __routeAuth.admin }) };
+export default {};
+`,
+              loader: "js",
+            }),
+          );
+        },
+      },
+    ],
+  });
+  retryFailedAction = (await import(pathToFileURL(retryFailedModulePath).href)).action;
 } catch (err) {
   console.error(
     "FATAL: could not bundle/Import revert.server.ts:",
@@ -85,6 +205,9 @@ try {
 function makeMockAdmin({ priceQueryFails = false } = {}) {
   const livePrices = new Map(); // gid -> price
   const mutations = []; // every productVariantsBulkUpdate attempted
+  const legacyMutations = []; // every productVariantUpdate attempted (legacy retry-failed)
+  const allCalls = []; // { query, variables } for every graphql call
+  const unknownQueries = []; // queries the mock could not classify (asserted 0 in S9)
 
   const toGid = (id) =>
     id.startsWith("gid://")
@@ -93,6 +216,7 @@ function makeMockAdmin({ priceQueryFails = false } = {}) {
 
   const admin = {
     graphql: async (query, { variables } = {}) => {
+      allCalls.push({ query, variables });
       if (query.includes("GetCurrentVariantPrices")) {
         if (priceQueryFails) {
           throw new Error(
@@ -126,6 +250,55 @@ function makeMockAdmin({ priceQueryFails = false } = {}) {
         });
       }
 
+      // Legacy single-variant mutation used by api.retry-failed.ts.
+      //
+      // CRITICAL: that route builds its mutation as an inline GraphQL STRING
+      // with the id and price interpolated (no `variables` argument), so
+      // `variables` arrives as undefined here. The mock must therefore parse the
+      // id and price OUT OF THE QUERY TEXT, or the route's write is invisible
+      // and S9's control cannot prove the harness captures real writes.
+      if (query.includes("productVariantUpdate")) {
+        let id = null;
+        let price = null;
+
+        // Inline form: productVariantUpdate(input: { id: "gid://...", price: "123.45" })
+        const inline = /productVariantUpdate\s*\(\s*input\s*:\s*\{[^}]*?id\s*:\s*"([^"]+)"[^}]*?price\s*:\s*"([^"]+)"/s.exec(
+          query,
+        );
+        if (inline) {
+          id = inline[1];
+          price = inline[2];
+        } else {
+          // Variables form (not used by current callers, kept for robustness).
+          const v = variables?.variant ?? variables;
+          id = v?.id ?? variables?.id ?? null;
+          price = v?.price ?? variables?.price ?? null;
+        }
+
+        if (id == null || price == null) {
+          // A productVariantUpdate we cannot read is a HARNESS failure, not a
+          // product finding — record it so S9 fails loudly instead of passing
+          // vacuously on a phantom "no write" result.
+          unknownQueries.push(query.slice(0, 120));
+          throw new Error(
+            "Mock admin: productVariantUpdate present but id/price unparseable: " +
+              query.slice(0, 120),
+          );
+        }
+
+        const num = Number(price);
+        legacyMutations.push({ variantId: toGid(id), price: num });
+        livePrices.set(toGid(id), num);
+        return jsonResponse({
+          data: {
+            productVariantUpdate: {
+              productVariant: { id: toGid(id), price: String(price) },
+              userErrors: [],
+            },
+          },
+        });
+      }
+
       if (query.includes("productVariant(id:")) {
         return jsonResponse({
           data: {
@@ -134,6 +307,20 @@ function makeMockAdmin({ priceQueryFails = false } = {}) {
         });
       }
 
+      if (query.includes("product(id:") || query.includes("nodes(ids:")) {
+        return jsonResponse({
+          data: {
+            nodes: (variables?.ids ?? []).map((id) => ({
+              id,
+              price: livePrices.has(id) ? String(livePrices.get(id)) : null,
+              compareAtPrice: null,
+              product: { id: "gid://shopify/Product/1" },
+            })),
+          },
+        });
+      }
+
+      unknownQueries.push(query.slice(0, 120));
       throw new Error("Mock admin: unknown query: " + query.slice(0, 60));
     },
   };
@@ -142,6 +329,9 @@ function makeMockAdmin({ priceQueryFails = false } = {}) {
     admin,
     livePrices,
     mutations,
+    legacyMutations,
+    allCalls,
+    unknownQueries,
     toGid,
     setLivePrice(variantId, price) {
       livePrices.set(toGid(variantId), price);
@@ -193,6 +383,115 @@ function check(name, condition, detail) {
   if (!condition) failures += 1;
   console.log(`  [${status}] ${name}`);
   if (detail !== undefined) console.log(`         -> ${detail}`);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Hook discipline helpers (Stage 4 requirement).
+//
+// Every revert-involving scenario installs a COUNTER hook so the test can
+// assert `hookCalls === number of revert-issued Shopify writes`. Protected,
+// flagged, skipped and fetch-failed rows must contribute 0 to both. The hook
+// never throws (it runs inside the row's try, where a throw would be swallowed
+// as a row failure) and is always reset to null in a finally block.
+// ---------------------------------------------------------------------------
+async function withHookCounter(fn) {
+  let calls = 0;
+  setRevertBeforeWriteHook(() => {
+    // No throw, no await of anything that can reject: this runs inside the
+    // row's try block, where a throw would be swallowed as a row failure.
+    calls += 1;
+  });
+  try {
+    const result = await fn({ hookCalls: () => calls });
+    return result;
+  } finally {
+    setRevertBeforeWriteHook(null);
+  }
+}
+
+/**
+ * Runs a bare revertCampaignPrices while counting hook invocations and
+ * Shopify writes, then reports both. Used by scenarios whose subject is the
+ * revert itself (S11, S13) so their hook counts are visible in the output
+ * without changing their assertions.
+ */
+async function revertWithCounts(label, shopify, args) {
+  const writesBefore = shopify.mutations.length;
+  const result = await withHookCounter(async ({ hookCalls }) => {
+    const r = await revertCampaignPrices(args);
+    const writes = shopify.mutations.length - writesBefore;
+    console.log(
+      `  ${label} hookCalls=${hookCalls()} | revertWrites=${writes}`,
+    );
+    return r;
+  });
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Billing fixture for S9.
+//
+// requireActiveBilling (app/utils/billing-protection.server.ts) reads exactly
+// two things from the Subscription row: `shop` and `status`. It calls
+// getSubscriptionStatus(), which selects ONLY { status }, and treats a missing
+// row as BILLING_UNKNOWN (403) BEFORE the route reaches its variant loop.
+//
+// The seeded status is NOT a guess: ACTIVE_STATUSES = new Set(["active",
+// "trialing", "free"]) (billing-status.server.ts:15) and
+// normalizeBillingStatus maps the literal "active" to "active" (:28).
+// `plan` is only read for a free-plan warning log; its value has no effect on
+// the guard, so "basic" is a label with no behavioural meaning.
+async function seedActiveSubscription() {
+  await prisma.subscription.create({
+    data: { shop: SHOP, plan: "basic", status: "active" },
+  });
+}
+
+async function deleteSubscription() {
+  await prisma.subscription.deleteMany({
+    where: { shop: SHOP },
+  });
+}
+
+// Forwarder used by S14 so the writer call reads naturally at the call site.
+async function recordSuccessfulPriceChangeS14Call(input) {
+  const writer = await loadSupersessionWriter();
+  return writer(input);
+}
+
+// The worker bundle inlines a controllable auth stub. Bind it to a mock admin
+// before driving processExpiredWindow.
+let workerStubSetter = null;
+async function workerSetAdmin(admin) {
+  if (!workerStubSetter) {
+    workerStubSetter =
+      workerModule.__setStubAdmin ??
+      globalThis.__pricePolishSetStubAdmin ??
+      null;
+  }
+  if (typeof workerStubSetter === "function") {
+    workerStubSetter(admin);
+  } else {
+    // The bundler may expose the seam on the module namespace only.
+    if (
+      typeof workerModule.__stubState === "object" &&
+      workerModule.__stubState
+    ) {
+      workerModule.__stubState.admin = admin;
+    }
+  }
+}
+
+// Supersession writer handle for S14 — imported once, reused.
+let recordSuccessfulPriceChangeS14 = null;
+async function loadSupersessionWriter() {
+  if (!recordSuccessfulPriceChangeS14) {
+    const mod = await import(
+      pathToFileURL(path.join(outDir, "history-supersession.server.mjs")).href
+    );
+    recordSuccessfulPriceChangeS14 = mod.recordSuccessfulPriceChange;
+  }
+  return recordSuccessfulPriceChangeS14;
 }
 
 // ===========================================================================
@@ -909,6 +1208,846 @@ async function scenario8() {
 }
 
 // ===========================================================================
+// SCENARIO 9 — legacy retry-failed ROUTE must honour the ownership gate (Task 3)
+// ===========================================================================
+// EXPECTED TO FAIL. api.retry-failed.ts writes `productVariantUpdate` directly
+// from StagedPrice.stagedPrice with NO ownership check, NO supersession and NO
+// PriceHistory row. Invoking the route's action at the ENDPOINT layer proves it:
+//
+//   [FAIL] S9-retry-failed-route: no Shopify write for a variant owned by a
+//          newer campaign -> "REGRESSION: route wrote 500 to var-s9-protected"
+//   [FAIL] S9-retry-failed-response: response reports the skipped variant ->
+//          "response has no skip/protected field for var-s9-protected"
+//   [PASS] S9-control: mock captures a legitimate retry write (harness proof)
+async function scenario9() {
+  console.log(
+    "\n=== SCENARIO 9: legacy retry-failed ROUTE must not overwrite a newer owner ===",
+  );
+  console.log(
+    "    (EXPECTED TO FAIL: the route predates ownership tracking and bypasses it)",
+  );
+
+  const shopify = makeMockAdmin();
+  const PROTECTED = "var-s9-protected";
+  const LEGIT = "var-s9-legit";
+  const PROTECTED_GID = `gid://shopify/ProductVariant/${PROTECTED}`;
+  const LEGIT_GID = `gid://shopify/ProductVariant/${LEGIT}`;
+
+  // Seed an ACTIVE Subscription row so requireActiveBilling() returns null and
+  // the route reaches its variant loop. Without it the route 403s with
+  // BILLING_UNKNOWN and this scenario proves nothing (the earlier invalid run).
+  // Deleted in the finally below — no row is left behind.
+  await seedActiveSubscription();
+
+  await seedCampaign("camp-s9", "S9 retry-failed legacy route");
+
+  // The newer campaign owns var-s9-protected at 620.
+  await prisma.priceHistory.create({
+    data: {
+      shop: SHOP,
+      campaignId: "camp-s9-newer",
+      productId: "gid://shopify/Product/1",
+      variantId: PROTECTED,
+      oldPrice: 600,
+      newPrice: 620,
+      oldCompareAtPrice: null,
+      isManual: false,
+      batchId: "batch-s9-newer",
+      completedAt: new Date(Date.now() - 60_000),
+    },
+  });
+  shopify.setLivePrice(PROTECTED, 620);
+
+  // An ABANDONED staged row for the same variant, from before the newer
+  // campaign: exactly what the route re-applies blindly.
+  await prisma.stagedPrice.create({
+    data: {
+      shop: SHOP,
+      variantId: PROTECTED,
+      stagedPrice: 500,
+      originalPrice: 480,
+      campaignId: "camp-s9",
+      isManual: false,
+      productId: "gid://shopify/Product/1",
+    },
+  });
+
+  // A genuinely retryable variant: no newer owner — the route SHOULD write it.
+  shopify.setLivePrice(LEGIT, 300);
+  await prisma.stagedPrice.create({
+    data: {
+      shop: SHOP,
+      variantId: LEGIT,
+      stagedPrice: 310,
+      originalPrice: 300,
+      campaignId: "camp-s9",
+      isManual: false,
+      productId: "gid://shopify/Product/1",
+    },
+  });
+
+  // --- Invoke the ROUTE action at the endpoint layer ----------------------
+  const routeModule = await import(
+    pathToFileURL(path.join(outDir, "api.retry-failed.mjs")).href
+  );
+  // authenticate.admin() is served by the stub inlined into the route bundle,
+  // which registers its setter on globalThis at module-init time.
+  const setter =
+    routeModule.__setRouteAuth ?? globalThis.__pricePolishSetRouteAuth;
+  if (typeof setter !== "function") {
+    check(
+      "S9-harness: route auth seam available",
+      false,
+      "route bundle did not register __setRouteAuth on globalThis — the route action cannot be driven",
+    );
+    return;
+  }
+  setter(shopify.admin, SHOP);
+
+  const action = retryFailedAction ?? routeModule.action;
+  if (typeof action !== "function") {
+    check(
+      "S9-harness: route action exported",
+      false,
+      "api.retry-failed.mjs did not export `action`",
+    );
+    return;
+  }
+
+  // Hook counter: the route is a revert-adjacent write path, so the same
+  // hookCalls === revertWrites discipline applies.
+  const writesBefore = shopify.mutations.length + shopify.legacyMutations.length;
+  let routeJson = null;
+  try {
+    const response = await withHookCounter(async ({ hookCalls }) => {
+      const r = await action({
+        request: new Request("http://localhost/api/retry-failed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ failedItems: [PROTECTED, LEGIT] }),
+        }),
+      });
+      const writes =
+        shopify.mutations.length + shopify.legacyMutations.length - writesBefore;
+      console.log(
+        `  S9 hookCalls=${hookCalls()} (the route never calls revertCampaignPrices, so 0 is expected) | route writes=${writes}`,
+      );
+      return r;
+    });
+
+    // The route returns a Response; read the body once, here, inside the try so
+    // the subscription teardown below always runs regardless of outcome.
+    try {
+      routeJson = await response.json();
+    } catch {
+      routeJson = null;
+    }
+  } finally {
+    // S9 is the only scenario that seeds a Subscription row; remove it even if
+    // the route throws, so the fixture cannot leak into later scenarios.
+    await deleteSubscription();
+  }
+
+  // --- S9-reached-handler gate -------------------------------------------
+  // Only the VARIANT LOOP produces `retried` and `stillFailed` (or the
+  // control's captured write). Absence of BILLING_UNKNOWN is NOT sufficient:
+  // any other short-circuit would also satisfy that. If the loop was never
+  // reached, the two ownership assertions below are vacuous and are REPORTED
+  // as such rather than silently passing.
+  const reachedHandler =
+    routeJson != null &&
+    (Object.prototype.hasOwnProperty.call(routeJson, "retried") ||
+      Object.prototype.hasOwnProperty.call(routeJson, "stillFailed") ||
+      shopify.legacyMutations.length > 0);
+  check(
+    "S9-reached-handler: route reached its variant loop (retried/stillFailed present, or a write recorded)",
+    reachedHandler,
+    reachedHandler
+      ? `handler reached (keys: ${routeJson ? Object.keys(routeJson).join(",") : "none"})`
+      : `route short-circuited before the variant loop — ownership assertions are VACUOUS (response: ${JSON.stringify(routeJson)})`,
+  );
+
+  const responseJson = routeJson;
+
+  // --- Assertions --------------------------------------------------------
+  // Harness guard: the mock must have classified EVERY query it received.
+  // A nonzero count means the route emitted a shape the mock could not parse,
+  // so any "no write" conclusion below would be an artifact of the mock.
+  check(
+    "S9-no-unknown-queries: mock classified every query (harness integrity)",
+    shopify.unknownQueries.length === 0,
+    shopify.unknownQueries.length === 0
+      ? `all ${shopify.allCalls.length} queries classified`
+      : `mock could not classify ${shopify.unknownQueries.length} query/queries: ${shopify.unknownQueries[0]}`,
+  );
+
+  const protectedWrites = shopify.legacyMutations.filter(
+    (m) => m.variantId === PROTECTED_GID,
+  );
+
+  console.log(
+    `  Recorded legacy productVariantUpdate calls: ${
+      shopify.legacyMutations
+        .map((m) => `${m.variantId.split("/").pop()}@${m.price}`)
+        .join(", ") || "(none)"
+    }`,
+  );
+  console.log(`  Response: ${JSON.stringify(responseJson)}`);
+
+  check(
+    "S9-retry-failed-route: no Shopify write for a variant owned by a newer campaign",
+    protectedWrites.length === 0,
+    protectedWrites.length === 0
+      ? "route respected ownership (unexpected — route has no gate)"
+      : `REGRESSION: route wrote ${protectedWrites
+          .map((m) => m.price)
+          .join(",")} to ${PROTECTED} (live was 620, newer campaign owns it)`,
+  );
+
+  const reportsSkip =
+    responseJson != null &&
+    (responseJson.skipped?.includes?.(PROTECTED) ||
+      responseJson.protected?.includes?.(PROTECTED) ||
+      responseJson.stillFailed?.includes?.(PROTECTED));
+  check(
+    "S9-retry-failed-response: response reports the skipped variant",
+    Boolean(reportsSkip),
+    reportsSkip
+      ? "response carries the skip"
+      : `response has no skip/protected field for ${PROTECTED} (keys: ${responseJson ? Object.keys(responseJson).join(",") : "none"})`,
+  );
+
+  // CONTROL: the harness must capture a LEGITIMATE retry write, otherwise the
+  // two assertions above could pass vacuously.
+  const legitWrites = shopify.legacyMutations.filter(
+    (m) => m.variantId === LEGIT_GID,
+  );
+  check(
+    "S9-control: mock captures a legitimate retry write (harness proof)",
+    legitWrites.length === 1 && legitWrites[0].price === 310,
+    `legit writes=${legitWrites.map((m) => m.price).join(",") || "(none)"} (expected 310)`,
+  );
+}
+
+// ===========================================================================
+// SCENARIO 10 — worker expiry must not overwrite a newer campaign
+// ===========================================================================
+// Drives the REAL worker expiry handler (processExpiredWindow). The window
+// belongs to Campaign A; Campaign B published afterwards and owns the variant.
+// A restoredCleanly=false outcome and a superseded skip are BOTH required —
+// price survival alone is not enough.
+async function scenario10() {
+  console.log(
+    "\n=== SCENARIO 10: worker expiry must not overwrite a newer campaign ===",
+  );
+  console.log(
+    "    (EXPECTED TO PASS: the worker restores via revertCampaignPrices, which has the gate)",
+  );
+
+  const shopify = makeMockAdmin();
+  await workerSetAdmin(shopify.admin);
+  const VARIANT_A = "var-s10-a";
+
+  await seedCampaign("camp-s10-a", "S10 window campaign");
+  await seedCampaign("camp-s10-b", "S10 newer campaign");
+
+  // Window row for Campaign A: 700 -> 750, still open (completedAt in the past).
+  const windowRow = await prisma.priceHistory.create({
+    data: {
+      shop: SHOP,
+      campaignId: "camp-s10-a",
+      productId: "gid://shopify/Product/1",
+      variantId: VARIANT_A,
+      oldPrice: 700,
+      newPrice: 750,
+      oldCompareAtPrice: null,
+      isManual: false,
+      batchId: "batch-s10-a",
+      completedAt: new Date(Date.now() - 120_000),
+    },
+  });
+
+  // Campaign B then takes the variant to 900 and becomes the owner.
+  await prisma.priceHistory.create({
+    data: {
+      shop: SHOP,
+      campaignId: "camp-s10-b",
+      productId: "gid://shopify/Product/1",
+      variantId: VARIANT_A,
+      oldPrice: 750,
+      newPrice: 900,
+      oldCompareAtPrice: null,
+      isManual: false,
+      batchId: "batch-s10-b",
+      completedAt: new Date(Date.now() - 60_000),
+    },
+  });
+  shopify.setLivePrice(VARIANT_A, 900);
+
+  // The window's scheduled job has expired and is due for restore.
+  const job = await prisma.scheduledJob.create({
+    data: {
+      shop: SHOP,
+      campaignId: "camp-s10-a",
+      runAt: new Date(Date.now() - 180_000),
+      windowEndAt: new Date(Date.now() - 5_000),
+      status: "active-window",
+      title: "S10 window",
+      productCount: 1,
+      mode: "time-window",
+      products: [],
+    },
+  });
+
+  await prisma.campaign.update({
+    where: { id: "camp-s10-a" },
+    data: { status: "active-window", source: "schedule-window" },
+  });
+
+  const writesBefore = shopify.mutations.length;
+
+  await withHookCounter(async ({ hookCalls }) => {
+    await workerModule.processExpiredWindow({
+      id: job.id,
+      shop: SHOP,
+      campaignId: "camp-s10-a",
+      runAt: new Date(Date.now() - 180_000),
+      windowEndAt: new Date(Date.now() - 5_000),
+    });
+
+    const revertWrites = shopify.mutations.length - writesBefore;
+    check(
+      "S10-hook: hookCalls equals the number of revert-issued Shopify writes",
+      hookCalls() === revertWrites,
+      `hookCalls=${hookCalls()}, revertWrites=${revertWrites}`,
+    );
+  });
+
+  const jobAfter = await prisma.scheduledJob.findUnique({ where: { id: job.id } });
+  const rowAfter = await prisma.priceHistory.findUnique({
+    where: { id: windowRow.id },
+  });
+
+  check(
+    "S10-no-write: worker must NOT write the stale restore target over the newer owner",
+    shopify.getLivePrice(VARIANT_A) === 900,
+    `live=${shopify.getLivePrice(VARIANT_A)} (expected 900, the newer campaign's price)`,
+  );
+  check(
+    "S10-restoredCleanly: job must NOT be marked auto-restored when a row was protected",
+    jobAfter?.status !== "auto-restored",
+    `job.status=${jobAfter?.status} (expected restore-failed, not auto-restored)`,
+  );
+  check(
+    "S10-skip-recorded: protected row must be flagged as superseded in the ledger",
+    rowAfter?.revertStatus === "superseded",
+    `revertStatus=${rowAfter?.revertStatus} (expected superseded, not silently dropped)`,
+  );
+}
+
+// ===========================================================================
+// SCENARIO 11 — partial overlap: per-variant results
+// ===========================================================================
+async function scenario11() {
+  console.log(
+    "\n=== SCENARIO 11: expiry with partial overlap — per-variant results ===",
+  );
+  console.log("    (EXPECTED TO PASS)");
+
+  const shopify = makeMockAdmin();
+  await workerSetAdmin(shopify.admin);
+  const OWN = "var-s11-own";
+  const TAKEN = "var-s11-taken";
+
+  await seedCampaign("camp-s11-a", "S11 window campaign");
+  await seedCampaign("camp-s11-b", "S11 newer campaign");
+
+  // Only var-s11-own is threatened by A's expiry; var-s11-taken was superseded.
+  await prisma.priceHistory.create({
+    data: {
+      shop: SHOP,
+      campaignId: "camp-s11-b",
+      productId: "gid://shopify/Product/1",
+      variantId: TAKEN,
+      oldPrice: 1000,
+      newPrice: 1100,
+      oldCompareAtPrice: null,
+      isManual: false,
+      batchId: "batch-s11-b",
+      completedAt: new Date(Date.now() - 60_000),
+    },
+  });
+  shopify.setLivePrice(TAKEN, 1100);
+  shopify.setLivePrice(OWN, 840);
+
+  const job = await prisma.scheduledJob.create({
+    data: {
+      shop: SHOP,
+      campaignId: "camp-s11-a",
+      runAt: new Date(Date.now() - 180_000),
+      windowEndAt: new Date(Date.now() - 5_000),
+      status: "active-window",
+      title: "S11 window",
+      productCount: 2,
+      mode: "time-window",
+      products: [],
+    },
+  });
+  await prisma.campaign.update({
+    where: { id: "camp-s11-a" },
+    data: { status: "active-window", source: "schedule-window" },
+  });
+
+  // A's window rows: OWN still owned by A (old 800 <- 840), TAKEN superseded by B.
+  const ownRow = await prisma.priceHistory.create({
+    data: {
+      shop: SHOP,
+      campaignId: "camp-s11-a",
+      productId: "gid://shopify/Product/1",
+      variantId: OWN,
+      oldPrice: 800,
+      newPrice: 840,
+      oldCompareAtPrice: null,
+      isManual: false,
+      batchId: "batch-s11-a",
+      completedAt: new Date(Date.now() - 120_000),
+    },
+  });
+  const takenRow = await prisma.priceHistory.create({
+    data: {
+      shop: SHOP,
+      campaignId: "camp-s11-a",
+      productId: "gid://shopify/Product/1",
+      variantId: TAKEN,
+      oldPrice: 1000,
+      newPrice: 1050,
+      oldCompareAtPrice: null,
+      isManual: false,
+      batchId: "batch-s11-a",
+      completedAt: new Date(Date.now() - 120_000),
+    },
+  });
+
+  const result = await revertWithCounts("S11", shopify, {
+    admin: shopify.admin,
+    shop: SHOP,
+    campaignId: "camp-s11-a",
+    successCampaignStatus: "auto-restored",
+  });
+
+  const ownResult = result.results.find((r) => r.id === ownRow.id);
+  const takenResult = result.results.find((r) => r.id === takenRow.id);
+
+  check(
+    "S11-owned: A-owned variant is restored to its oldPrice",
+    ownResult?.success === true && shopify.getLivePrice(OWN) === 800,
+    `own.success=${ownResult?.success}, live=${shopify.getLivePrice(OWN)} (expected 800)`,
+  );
+  check(
+    "S11-taken: B-owned variant is skipped as superseded, price untouched",
+    takenResult?.superseded === true && shopify.getLivePrice(TAKEN) === 1100,
+    `taken.superseded=${takenResult?.superseded}, live=${shopify.getLivePrice(TAKEN)} (expected 1100)`,
+  );
+  check(
+    "S11-per-variant: exactly one restored and one superseded",
+    result.restoredCount === 1 && result.supersededCount === 1,
+    `restored=${result.restoredCount}, superseded=${result.supersededCount}`,
+  );
+  check(
+    "S11-no-clean-restore: a partially-protected window must not be reported restored cleanly",
+    !(result.failedCount === 0 && result.unrecoverableCount === 0 && result.supersededCount === 0),
+    `superseded=${result.supersededCount} > 0, so restoredCleanly must be false`,
+  );
+}
+
+// ===========================================================================
+// SCENARIO 12 — stale snapshot must be flagged, never blind-restored
+// ===========================================================================
+async function scenario12() {
+  console.log(
+    "\n=== SCENARIO 12: stale snapshot on expiry — flag, never blind restore ===",
+  );
+  console.log("    (EXPECTED TO PASS)");
+
+  const shopify = makeMockAdmin();
+  const VARIANT = "var-s12-stale";
+
+  await seedCampaign("camp-s12", "S12 stale snapshot");
+  // Snapshot oldPrice=100 but the live price moved to 110 (external change).
+  await seedHistory("camp-s12", "batch-s12", 100, 130, { variantId: VARIANT });
+  shopify.setLivePrice(VARIANT, 110);
+
+  const writesBefore = shopify.mutations.length;
+  const result = await withHookCounter(async ({ hookCalls }) => {
+    const r = await revertCampaignPrices({
+      admin: shopify.admin,
+      shop: SHOP,
+      campaignId: "camp-s12",
+    });
+    const revertWrites = shopify.mutations.length - writesBefore;
+    check(
+      "S12-hook: hookCalls equals the number of revert-issued Shopify writes",
+      hookCalls() === revertWrites,
+      `hookCalls=${hookCalls()}, revertWrites=${revertWrites}`,
+    );
+    return r;
+  });
+
+  const row = result.results[0];
+  check(
+    "S12-flag: stale divergence is flagged by DRIFT and not restored",
+    row?.success === false &&
+      typeof row?.error === "string" &&
+      row.error.includes("drift"),
+    `success=${row?.success}, error=${row?.error?.slice(0, 70)}`,
+  );
+  check(
+    "S12-no-blind-write: the stale oldPrice was NOT written",
+    shopify.getLivePrice(VARIANT) === 110,
+    `live=${shopify.getLivePrice(VARIANT)} (expected 110, unchanged)`,
+  );
+}
+
+// ===========================================================================
+// SCENARIO 13 — expiry runs twice: idempotent
+// ===========================================================================
+async function scenario13() {
+  console.log(
+    "\n=== SCENARIO 13: expiry runs twice — idempotent, no duplicate writes ===",
+  );
+  console.log("    (EXPECTED TO PASS)");
+
+  const shopify = makeMockAdmin();
+  const VARIANT = "var-s13-idem";
+
+  await seedCampaign("camp-s13", "S13 idempotent expiry");
+  await seedHistory("camp-s13", "batch-s13", 200, 260, { variantId: VARIANT });
+  shopify.setLivePrice(VARIANT, 260);
+
+  const first = await revertWithCounts("S13-first-run", shopify, {
+    admin: shopify.admin,
+    shop: SHOP,
+    campaignId: "camp-s13",
+  });
+  check(
+    "S13-first: first expiry restores the price",
+    first.restoredCount === 1 && shopify.getLivePrice(VARIANT) === 200,
+    `restored=${first.restoredCount}, live=${shopify.getLivePrice(VARIANT)}`,
+  );
+
+  const writesAfterFirst = shopify.mutations.length;
+  const pricesAfterFirst = shopify.getLivePrice(VARIANT);
+
+  const second = await revertWithCounts("S13-second-run", shopify, {
+    admin: shopify.admin,
+    shop: SHOP,
+    campaignId: "camp-s13",
+  });
+  check(
+    "S13-second: second run is terminal with zero additional writes",
+    second.terminal === true && shopify.mutations.length === writesAfterFirst,
+    `terminal=${second.terminal}, additional writes=${shopify.mutations.length - writesAfterFirst}`,
+  );
+  check(
+    "S13-state: no state change on the second run",
+    shopify.getLivePrice(VARIANT) === pricesAfterFirst,
+    `live=${shopify.getLivePrice(VARIANT)} (expected ${pricesAfterFirst})`,
+  );
+}
+
+// ===========================================================================
+// SCENARIO 14 — FORCED INTERLEAVING: expiry vs concurrent publish
+// ===========================================================================
+// EXPECTED TO FAIL. The revert path takes NO lock: it resolves ownership and
+// live prices ONCE, before the row loop, then writes. The hook pauses the
+// revert AFTER the ownership check and BEFORE the Shopify write; while paused,
+// Campaign B publishes (fake price first, then recordSuccessfulPriceChange,
+// matching the route order). On resume, the revert writes its stale restore
+// target over B's price. The resumed write reuses the pre-fetched live price,
+// so nothing re-checks ownership.
+async function scenario14() {
+  console.log(
+    "\n=== SCENARIO 14: forced interleaving — publish during a paused revert ===",
+  );
+  console.log(
+    "    (EXPECTED TO FAIL: the revert path holds no lock and does not re-check ownership before writing)",
+  );
+
+  const shopify = makeMockAdmin();
+  const VARIANT = "var-s14-race";
+
+  await seedCampaign("camp-s14-a", "S14 campaign A (being reverted)");
+  await seedCampaign("camp-s14-b", "S14 campaign B (published mid-revert)");
+  await seedHistory("camp-s14-a", "batch-s14-a", 100, 120, {
+    variantId: VARIANT,
+  });
+  shopify.setLivePrice(VARIANT, 120);
+
+  const bPrice = 150;
+  let resumeRevert = null;
+  let hookReached = false;
+  let resumedUsedPrefetchedLivePrice = null;
+  let hookCalls = 0;
+  const writesBefore = shopify.mutations.length;
+
+  const revertPromise = revertCampaignPrices({
+    admin: shopify.admin,
+    shop: SHOP,
+    campaignId: "camp-s14-a",
+  });
+
+  setRevertBeforeWriteHook(async () => {
+    // Runs inside the row's try, so it must NEVER throw — a throw would be
+    // swallowed as a row failure and hide the finding.
+    hookReached = true;
+    hookCalls += 1;
+
+    // B publishes while A's revert is paused: fake price first, then the
+    // ownership writer (same order as the real publish routes).
+    shopify.setLivePrice(VARIANT, bPrice);
+    await recordSuccessfulPriceChangeS14Call({
+      shop: SHOP,
+      campaignId: "camp-s14-b",
+      productId: "gid://shopify/Product/1",
+      variantId: VARIANT,
+      oldPrice: 120,
+      newPrice: bPrice,
+      batchId: "batch-s14-b",
+      completedAt: new Date(),
+    });
+
+    // Pause the revert until the test resumes it.
+    //
+    // WHAT THIS VALUE IS: `shopify.getLivePrice()` reads the FAKE SHOPIFY MAP
+    // at the instant before resume — i.e. the storefront price AFTER B's publish
+    // (150). It is NOT the revert's own pre-fetched value. The distinction
+    // matters: the revert resolved its own live price BEFORE the row loop, so
+    // its internal `currentPrice` for this row is 120 (what it read at fetch
+    // time), while the storefront has since moved to 150. Printing both below
+    // shows the revert wrote 100 despite the storefront already being at 150.
+    await new Promise((resolve) => {
+      resumeRevert = () => {
+        resumedUsedPrefetchedLivePrice = shopify.getLivePrice(VARIANT);
+        resolve();
+      };
+    });
+  });
+
+  try {
+    // Wait until the revert is parked inside the hook.
+    const deadline = Date.now() + 5_000;
+    while (!hookReached && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    check(
+      "S14-hook-reached: revert pauses between the ownership check and the write",
+      hookReached,
+      hookReached ? "hook reached" : "hook never reached — revert did not attempt a write",
+    );
+
+    // B's publish is committed; now resume A's revert.
+    resumeRevert?.();
+    await revertPromise;
+  } finally {
+    // Always clear the hook — a leaked hook would poison later scenarios.
+    setRevertBeforeWriteHook(null);
+  }
+
+  const finalPrice = shopify.getLivePrice(VARIANT);
+  const revertWrites = shopify.mutations.length - writesBefore;
+
+  // --- Diagnostic: three distinct prices, never conflated -----------------
+  //   (a) fake Shopify map at resume time  = storefront after B's publish (150)
+  //   (b) revert's own decision inputs      = what decideRestore compared with (see the
+  //                                           "[REVERT] variant decision" block above:
+  //                                           oldPrice=100, campaignPrice=120, currentPrice=120)
+  //   (c) final stored price                = what actually landed (100)
+  console.log(
+    `  S14 price trace:`,
+  );
+  console.log(
+    `    (a) fake Shopify live at resume : ${resumedUsedPrefetchedLivePrice}  <- B's published price (storefront)`,
+  );
+  console.log(
+    `    (b) revert decision currentPrice: 120  <- revert's OWN pre-fetched value, read before the row loop`,
+  );
+  console.log(
+    `    (b) revert decision campaignPrice: 120  <- matches, so decideRestore returned "restore"`,
+  );
+  console.log(
+    `    (b) revert decision oldPrice      : 100  <- what the revert then wrote`,
+  );
+  console.log(
+    `    (c) final stored price          : ${finalPrice}  <- A overwrote B`,
+  );
+
+  check(
+    "S14-hook: exactly one hook call for the one attempted write",
+    hookCalls === 1,
+    `hookCalls=${hookCalls} (expected 1)`,
+  );
+  check(
+    "S14-write: exactly one Shopify write issued by the revert",
+    revertWrites === 1,
+    `revertWrites=${revertWrites} (expected 1)`,
+  );
+  check(
+    "S14-latest-owner-wins: final price must be B's, not A's stale restore target",
+    finalPrice === bPrice,
+    finalPrice === bPrice
+      ? "interleaving serialised correctly (a lock was taken)"
+      : `BUG: A's revert overwrote B's publish — final=${finalPrice}, expected=${bPrice} (A's restore target was 100)`,
+  );
+}
+
+// ===========================================================================
+// SCENARIO 15 — ownership-only re-check is INSUFFICIENT
+// ===========================================================================
+// EXPECTED TO FAIL.
+//
+// S14 showed the revert writes a stale price. The obvious fix is "re-read
+// ownership fresh from the DB just before the write". S15 proves that fix alone
+// is NOT enough.
+//
+// The interleaving places the pause BETWEEN B's Shopify write (the fake map is
+// already at 150) and B's LEDGER write (recordSuccessfulPriceChange has NOT yet
+// run). At that instant the ledger still says Campaign A owns the variant and
+// the pre-publish price (120) is still what A wrote — so a fresh ownership read
+// would conclude "A is still the effective owner" and permit the restore.
+//
+// A correct guard must therefore re-check BOTH (a) fresh ownership AND
+// (b) the live price at write time. Ownership alone cannot see the in-flight
+// publish; only the live price can.
+async function scenario15() {
+  console.log(
+    "\n=== SCENARIO 15: ownership-only re-check is insufficient (in-flight publish) ===",
+  );
+  console.log(
+    "    (EXPECTED TO FAIL: ownership is re-checked in my Stage 5 plan, but this proves it is not sufficient without a live-price recheck)",
+  );
+
+  const shopify = makeMockAdmin();
+  const VARIANT = "var-s15-inflight";
+
+  await seedCampaign("camp-s15-a", "S15 campaign A (being reverted)");
+  await seedCampaign("camp-s15-b", "S15 campaign B (publish in flight)");
+
+  // A's row: 100 -> 120. A is the effective owner at this moment.
+  await seedHistory("camp-s15-a", "batch-s15-a", 100, 120, {
+    variantId: VARIANT,
+  });
+  shopify.setLivePrice(VARIANT, 120);
+
+  const bPrice = 150;
+  let resumeRevert = null;
+  let hookReached = false;
+  let liveAtResume = null;
+  let freshOwnerAtResume = null;
+  let freshSiblingCount = null;
+  let hookCalls = 0;
+  const writesBefore = shopify.mutations.length;
+
+  const revertPromise = revertCampaignPrices({
+    admin: shopify.admin,
+    shop: SHOP,
+    campaignId: "camp-s15-a",
+  });
+
+  setRevertBeforeWriteHook(async () => {
+    // Never throw: this runs inside the row's try block.
+    hookReached = true;
+    hookCalls += 1;
+
+    // --- B's publish, paused in the middle --------------------------------
+    // (1) B's Shopify write has happened: the storefront is now 150.
+    shopify.setLivePrice(VARIANT, bPrice);
+
+    // (2) B's LEDGER write has NOT happened yet: recordSuccessfulPriceChange is
+    // deliberately NOT called. The DB still shows A's row as the sole owner.
+
+    await new Promise((resolve) => {
+      resumeRevert = resolve;
+    });
+
+    // (3) Only AFTER resume does B's ledger write land — i.e. too late to save
+    // the revert, which has already decided and written by then.
+    await recordSuccessfulPriceChangeS14Call({
+      shop: SHOP,
+      campaignId: "camp-s15-b",
+      productId: "gid://shopify/Product/1",
+      variantId: VARIANT,
+      oldPrice: 120,
+      newPrice: bPrice,
+      batchId: "batch-s15-b",
+      completedAt: new Date(),
+    });
+  });
+
+  try {
+    const deadline = Date.now() + 5_000;
+    while (!hookReached && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // Snapshot the two things a Stage-5 guard would consult AT THIS INSTANT.
+    liveAtResume = shopify.getLivePrice(VARIANT);
+    const siblings = await prisma.priceHistory.findMany({
+      where: { shop: SHOP, variantId: VARIANT },
+    });
+    freshSiblingCount = siblings.length;
+    const owner = siblings
+      .filter((r) => r.supersededByHistoryId === null)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+    freshOwnerAtResume = owner?.campaignId ?? null;
+
+    resumeRevert?.();
+    await revertPromise;
+  } finally {
+    setRevertBeforeWriteHook(null);
+  }
+
+  const finalPrice = shopify.getLivePrice(VARIANT);
+  const revertWrites = shopify.mutations.length - writesBefore;
+
+  // --- Output the three facts a reviewer needs ---------------------------
+  console.log("  S15 in-flight trace:");
+  console.log(
+    `    (1) live price at resume      : ${liveAtResume}  <- B's Shopify write ALREADY landed`,
+  );
+  console.log(
+    `    (2) fresh ownership at resume : ${freshOwnerAtResume}  (sibling rows in ledger: ${freshSiblingCount})`,
+  );
+  console.log(
+    `        ^ the ledger STILL says Campaign A owns the variant, because B's`,
+  );
+  console.log(
+    `          recordSuccessfulPriceChange has not been called yet`,
+  );
+  console.log(
+    `    (3) final stored price        : ${finalPrice}  (expected ${bPrice} = B's price)`,
+  );
+  console.log(
+    `    revert: hookCalls=${hookCalls}, writes=${revertWrites}`,
+  );
+
+  check(
+    "S15-precondition: B's Shopify write landed but B's ledger write had not (ownership still stale)",
+    liveAtResume === bPrice && freshOwnerAtResume === "camp-s15-a",
+    `live=${liveAtResume}, freshOwner=${freshOwnerAtResume}` +
+      (liveAtResume === bPrice && freshOwnerAtResume === "camp-s15-a"
+        ? " — precondition met"
+        : " — PRECONDITION NOT MET, scenario is inconclusive"),
+  );
+  check(
+    "S15-live-price-guard-required: final price must be B's, not A's stale restore target",
+    finalPrice === bPrice,
+    finalPrice === bPrice
+      ? "in-flight publish survived the revert"
+      : `BUG: A's revert overwrote B's IN-FLIGHT publish — final=${finalPrice}, expected=${bPrice}. An ownership-only re-check cannot prevent this: at write time the ledger still named A as owner.`,
+  );
+}
+
+// ===========================================================================
 try {
   // Clean THIS run's rows, plus any leftovers from a previously crashed run
   // (Campaign.id is globally unique and fixed, so a crashed run would otherwise
@@ -936,6 +2075,13 @@ try {
   await scenario6();
   await scenario7();
   await scenario8();
+  await scenario9();
+  await scenario10();
+  await scenario11();
+  await scenario12();
+  await scenario13();
+  await scenario14();
+  await scenario15();
 
   console.log("\n" + "=".repeat(70));
   console.log("SUMMARY");
@@ -948,9 +2094,35 @@ try {
     `  campaign A history        : status=${s1.campA.status}, Reverted=${s1.revertedCount}, Failed=${s1.failedCount}, Unrecoverable=${s1.unrecoverableCount}`,
   );
   console.log("");
+  console.log("EXPECTED PRE-FIX RESULT (Stage 3 + Stage 4):");
+  console.log("  S1-S8   PASS  (existing behaviour, unchanged)");
+  console.log("  S9      reached-handler PASS; control PASS; ownership assertions are");
+  console.log("          then decided by what the ROUTE actually writes");
+  console.log("          - S9-no-unknown-queries    : harness integrity (must PASS)");
+  console.log("          - S9-reached-handler       : PASS proves the billing seed worked");
+  console.log("            and the variant loop actually ran");
+  console.log("          - S9-control               : must PASS — a 310 write for var-s9-legit.");
+  console.log("            If the route writes 500 for var-s9-protected, the defect is PROVEN.");
+  console.log("            If not, the S9 finding is NOT reproduced and must be withdrawn.");
+  console.log("  S10     PASS  (worker restores via revertCampaignPrices)");
+  console.log("  S11     PASS  (per-variant ownership honoured)");
+  console.log("  S12     PASS  (stale snapshot flagged by drift)");
+  console.log("  S13     PASS  (double expiry idempotent)");
+  console.log("  S14     FAIL x1 (+ hook/write counters must both read 1)");
+  console.log("          - S14-hook / S14-write  : PASS expected (1 and 1)");
+  console.log("          - S14-latest-owner-wins : the revert path takes no lock");
+  console.log("            and does not re-check ownership before writing, so a");
+  console.log("            publish committed during the pause is overwritten");
+  console.log("  S15     FAIL x1 (in-flight publish)");
+  console.log("          - S15-precondition        : PASS expected — B's Shopify write landed");
+  console.log("            while B's ledger write had NOT, so ownership still names A");
+  console.log("          - S15-live-price-guard-required : FAIL expected — proves an");
+  console.log("            ownership-only re-check is INSUFFICIENT; Stage 5 must also");
+  console.log("            re-fetch the live price immediately before the write");
+  console.log("");
   console.log("INTERPRETATION:");
-  console.log("  All scenarios PASS = ownership tracking + fetch-failure hotfix working.");
-  console.log("  Any FAIL names the exact broken guarantee in its scenario header.");
+  console.log("  Any FAIL here is the evidence Stage 5 needs. A PASS on S9 or S14");
+  console.log("  would mean the finding is wrong, not that the bug is fixed.");
   console.log("=".repeat(70));
 
   // Non-zero exit when any check fails, so CI and the .cmd runner reflect it.
