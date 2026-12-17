@@ -28,6 +28,19 @@ export type RevertResultRow = {
   unrecoverableReason?: string;
   /** True when the row was shielded because a newer change owns the variant. */
   superseded?: boolean;
+  /**
+   * The history row that superseded this one, when known at flag time. Set by
+   * the pre-write ownership re-check (Stage 5a) when a newer row appeared while
+   * the revert was running.
+   */
+  supersededByHistoryId?: string;
+  /**
+   * True when the pre-write freshness re-check (Stage 5a) blocked the restore —
+   * either the live price moved between the pre-fetch and the write, or the
+   * live price could not be re-verified. Distinct from the earlier, coarser
+   * drift guard so callers can tell the two apart.
+   */
+  recheckBlocked?: boolean;
 };
 
 export type RevertCampaignPricesOptions = {
@@ -380,6 +393,85 @@ export async function revertCampaignPrices({
   );
   const livePricesMap = await fetchLiveVariantPrices(admin, uniqueVariantGids);
 
+  // ── Stage 5a: pre-write freshness re-check ────────────────────────────────
+  //
+  // The pre-fetch above happens ONCE, before the row loop. Between that read
+  // and the actual Shopify write for a given row, another operation can commit
+  // a newer price for the same variant. Scenarios 14 and 15 both reproduce
+  // this:
+  //
+  //   * S14 — a publish completes end-to-end (Shopify write AND ledger write)
+  //           during the window. Re-reading ownership would catch it.
+  //   * S15 — a publish's Shopify write lands but its ledger write has NOT yet
+  //           been committed. The ledger still names THIS campaign as owner, so
+  //           an ownership-only re-check would STILL authorize the restore.
+  //           Only re-reading the live price catches this in-flight case.
+  //
+  // So immediately before each write we do BOTH, and treat either divergence as
+  // a block:
+  //   (a) re-fetch the live price for THAT ROW'S variant ONLY, freshly, via
+  //       fetchFreshLivePriceForVariant, and re-run decideRestore against it,
+  //       and
+  //   (b) re-read ownership for that variant from the DB — in case a newer
+  //       row was inserted while we iterated.
+  //
+  // NO CACHING. Each row that reaches a restore issues its own single-variant
+  // price query. A per-product cache (the first draft of this change) was
+  // removed because it let row N be judged against a price read BEFORE rows
+  // 1..N-1 wrote — a strictly larger window than the one being closed, i.e. the
+  // bug would reappear for every row after the first of each product.
+  //
+  // QUERY COST: exactly one extra Shopify query per row that reaches a restore.
+  // A 26-variant revert where all 26 rows restore costs 26 extra queries; a
+  // 300-variant revert costs up to 300. This is a real latency cost, accepted
+  // deliberately in exchange for a per-row window that is genuinely narrow. If
+  // this becomes a problem the correct fix is to batch the RE-CHECK AND THE
+  // WRITES TOGETHER (fetch a batch, write that batch, then fetch the next) —
+  // NOT to cache prices across writes, which is the bug this comment documents.
+  //
+  // RESIDUAL WINDOW (documented, not eliminated): for each row, the re-check
+  // and that row's write remain two separate operations with one Shopify round
+  // trip between them, and there is no compare-and-swap on the mutation. A
+  // publish that commits entirely inside that final round trip can still be
+  // overwritten. The window is narrowed from "the whole row loop" to "one
+  // Shopify call, per row" — not closed. Closing it would require a
+  // compare-and-swap/optimistic-concurrency token on the Shopify price mutation
+  // (Shopify exposes no such primitive for price) or holding a DB lock across
+  // the network call, which trades a narrow race for long-lived row locks and
+  // blocked concurrent publishes. That trade is deliberately NOT taken here.
+  //
+  /**
+   * Fetches the live price for EXACTLY ONE variant, immediately before that
+   * variant's write. No caching, no reuse across rows.
+   *
+   * WHY NO CACHE (this is load-bearing, not an optimisation choice): a row's
+   * re-check must judge the price as it is at the moment of THAT row's write.
+   * A shared per-product cache would let row N be judged against a price read
+   * before rows 1..N-1 wrote, which is a strictly LARGER window than the one we
+   * are closing — i.e. it would reintroduce the bug for every row after the
+   * first of each product. So the cache was removed deliberately.
+   *
+   * Returns null when the price could not be read or parsed. Callers MUST treat
+   * null as "block this row", never as "fall back to the pre-fetched value".
+   */
+  async function fetchFreshLivePriceForVariant(
+    variantGid: string
+  ): Promise<LiveVariantPrice | null> {
+    try {
+      const map = await fetchLiveVariantPrices(admin, [variantGid]);
+      // fetchLiveVariantPrices only inserts entries it could parse; a missing
+      // entry means the variant was not returned (deleted) or the response was
+      // unparseable. Either way we cannot verify, so return null to block.
+      return map.get(variantGid) ?? null;
+    } catch (err) {
+      console.warn(
+        `[REVERT] ⚠️ Fresh live-price re-check failed for variant ${variantGid} — row will be blocked, not blindly restored`,
+        err
+      );
+      return null;
+    }
+  }
+
   const mutation = `
     mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
       productVariantsBulkUpdate(productId: $productId, variants: $variants) {
@@ -536,6 +628,131 @@ export async function revertCampaignPrices({
         continue;
       }
 
+      // TEST HOOK: fire BEFORE the Stage 5a re-check, so pausing here
+      // represents "this row is about to do its freshness re-check and then
+      // write". Tests that pause here and interleave a publish are therefore
+      // exercising the real pre-check→write window, not a window that the
+      // re-check has already closed. No-op in production.
+      await revertBeforeWriteHook?.(record);
+
+      // ── Stage 5a: fresh pre-write re-check ───────────────────────────────
+      // Runs IMMEDIATELY before this row's mutation and reads ONLY this row's
+      // variant — no cache, no reuse (see fetchFreshLivePriceForVariant for why
+      // reuse would widen the very window we are closing). Closes the race that
+      // scenarios 14 and 15 exploit. Cost: exactly one Shopify query per row
+      // that reaches a restore; protected/flagged/skipped rows pay nothing.
+      //
+      // (a) Re-evaluate DRIFT against the FRESH live price, not the pre-fetched
+      //     one. This is the check that catches an in-flight publish (S15): the
+      //     storefront already shows the newer price even though the ledger
+      //     does not yet name the newer owner.
+      const freshLive = await fetchFreshLivePriceForVariant(variantGid);
+
+      if (freshLive === null) {
+        const reason =
+          "Live price could not be re-verified immediately before restore. " +
+          "Revert skipped for this variant for safety — manual review required.";
+        console.warn(
+          "[REVERT] 🛡️ fresh live-price re-check unavailable — blocking restore",
+          { variantId: record.variantId, historyId: record.id }
+        );
+        results.push({
+          id: record.id,
+          variantId: record.variantId,
+          success: false,
+          error: reason,
+          recheckBlocked: true,
+        });
+        continue;
+      }
+
+      const freshCurrentPrice = freshLive.price;
+      const freshDecision = decideRestore(
+        record.oldPrice,
+        campaignPrice,
+        freshCurrentPrice
+      );
+
+      if (freshDecision.action !== "restore") {
+        // A divergence appeared between the pre-fetch and now. Flag it with a
+        // DISTINCT reason so it is distinguishable from the ordinary drift
+        // guard (which fired earlier against the stale pre-fetched value).
+        const recheckReason =
+          freshDecision.action === "flag"
+            ? `Price changed during revert (re-check): expected ${campaignPrice}, found ${freshCurrentPrice}. ` +
+              "A newer price change landed while this revert was running — skipped to avoid overwriting it. Manual review required."
+            : `Price changed during revert (re-check): the variant no longer matches this campaign (expected ${campaignPrice}, found ${freshCurrentPrice}). Skipped.`;
+
+        console.warn(
+          "[REVERT] 🛡️ pre-write re-check blocked restore (live price moved)",
+          {
+            variantId: record.variantId,
+            historyId: record.id,
+            expected: campaignPrice,
+            foundAtRecheck: freshCurrentPrice,
+            foundAtPrefetch: currentPrice,
+          }
+        );
+
+        results.push({
+          id: record.id,
+          variantId: record.variantId,
+          success: false,
+          error: recheckReason,
+          recheckBlocked: true,
+        });
+        continue;
+      }
+
+      // (b) Re-read OWNERSHIP fresh from the DB. This catches S14 (a publish
+      //     that completed its ledger write during the window). It does NOT
+      //     catch S15 — that is why (a) exists — but it is cheap and covers
+      //     the ledger-visible case without a lock.
+      const freshOwnershipRows = await prisma.priceHistory.findMany({
+        where: { shop, variantId: { in: collectVariantIdForms([record.variantId]) } },
+        select: {
+          id: true,
+          variantId: true,
+          createdAt: true,
+          completedAt: true,
+          supersededByHistoryId: true,
+        },
+      });
+      const freshOwnership = resolveEffectiveOwnerByVariant(
+        freshOwnershipRows.map((row) => ({
+          id: row.id,
+          variantId: canonicalVariantId(row.variantId),
+          createdAt: row.createdAt,
+          completedAt: row.completedAt,
+          supersededByHistoryId: row.supersededByHistoryId,
+        }))
+      ).get(canonicalVariantId(record.variantId));
+
+      if (freshOwnership && freshOwnership.id !== record.id) {
+        const recheckReason =
+          `A newer price change was recorded for this variant while the revert was running ` +
+          `(history: ${freshOwnership.id}). Revert skipped to avoid overwriting it. Manual review required.`;
+
+        console.warn(
+          "[REVERT] 🛡️ pre-write re-check blocked restore (ownership changed)",
+          {
+            variantId: record.variantId,
+            historyId: record.id,
+            freshOwnerId: freshOwnership.id,
+          }
+        );
+
+        results.push({
+          id: record.id,
+          variantId: record.variantId,
+          success: false,
+          error: recheckReason,
+          superseded: true,
+          supersededByHistoryId: freshOwnership.id,
+        });
+        continue;
+      }
+
       const hasOldCompareAtPrice =
         record.oldCompareAtPrice != null &&
         Number.isFinite(record.oldCompareAtPrice);
@@ -556,9 +773,6 @@ export async function revertCampaignPrices({
       if (hasOldCompareAtPrice) {
         variantInput.compareAtPrice = Number(record.oldCompareAtPrice).toFixed(2);
       }
-
-      // TEST HOOK: between ownership check and Shopify write (no-op in prod)
-      await revertBeforeWriteHook?.(record);
 
       const response = await admin.graphql(mutation, {
         variables: {
