@@ -25,8 +25,11 @@ if errorlevel 1 (
 )
 
 echo --- Running revert regression test S1-S15 (uses DATABASE_URL from .env) --- >> ScriptRanResult.txt
-echo --- NOTE: S9-control, S14-latest-owner-wins and S15-live-price-guard-required --- >> ScriptRanResult.txt
-echo --- are expected to FAIL pre-fix (Stage 3/4 evidence) --- >> ScriptRanResult.txt
+echo --- POST Stage 5a. EXPECTED FAILURES are S9 only (findings, not regressions): --- >> ScriptRanResult.txt
+echo ---   S9-unrecorded-write (real defect), S9-retry-failed-response (format gap), --- >> ScriptRanResult.txt
+echo ---   S9-retry-failed-route (POLICY-DEPENDENT, not a proven bug). --- >> ScriptRanResult.txt
+echo --- EXPECTED PASS: S1-S8, S10-S15, and S9 harness checks --- >> ScriptRanResult.txt
+echo ---   (S9-reached-handler, S9-no-unknown-queries, S9-control). --- >> ScriptRanResult.txt
 echo. >> ScriptRanResult.txt
 
 node --env-file=.env tests\revert-regression.test.mjs >> ScriptRanResult.txt 2>&1

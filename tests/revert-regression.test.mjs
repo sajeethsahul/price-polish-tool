@@ -1221,10 +1221,19 @@ async function scenario8() {
 //   [PASS] S9-control: mock captures a legitimate retry write (harness proof)
 async function scenario9() {
   console.log(
-    "\n=== SCENARIO 9: legacy retry-failed ROUTE must not overwrite a newer owner ===",
+    "\n=== SCENARIO 9: legacy retry-failed ROUTE — unrecorded write (publish-type path) ===",
   );
   console.log(
-    "    (EXPECTED TO FAIL: the route predates ownership tracking and bypasses it)",
+    "    (EXPECTED: S9-unrecorded-write FAILS — a real defect. The route is a",
+  );
+  console.log(
+    "     PUBLISH-type path (re-applies StagedPrice), so the revert gate does not",
+  );
+  console.log(
+    "     apply and its 'writes over a newer owner' result is POLICY-DEPENDENT,",
+  );
+  console.log(
+    "     not a proven bug. Harness checks must PASS.)",
   );
 
   const shopify = makeMockAdmin();
@@ -1314,6 +1323,14 @@ async function scenario9() {
     return;
   }
 
+  // Baseline for the unrecorded-write assertion below: PriceHistory rows for the
+  // CONTROL variant before the route runs. The route is a publish-type path, so
+  // a correct implementation records a history row; an unchanged count means the
+  // Shopify write left no ledger row.
+  const historyRowsBeforeS9 = await prisma.priceHistory.count({
+    where: { shop: SHOP, variantId: LEGIT },
+  });
+
   // Hook counter: the route is a revert-adjacent write path, so the same
   // hookCalls === revertWrites discipline applies.
   const writesBefore = shopify.mutations.length + shopify.legacyMutations.length;
@@ -1394,14 +1411,43 @@ async function scenario9() {
   );
   console.log(`  Response: ${JSON.stringify(responseJson)}`);
 
+  // POLICY-DEPENDENT (not decided): api.retry-failed.ts is a PUBLISH-type path
+  // — it re-applies StagedPrice rows — not a restore path, so it is NOT covered
+  // by the revert gate. Whether a publish-type path should refuse to re-apply a
+  // staged value that a newer campaign has since taken ownership of is an open
+  // policy question, not an established defect. The assertion is kept so the
+  // current behaviour is visible and cannot drift silently, but it is labelled
+  // policy-dependent: a FAIL here is an observation, not a proven bug.
   check(
-    "S9-retry-failed-route: no Shopify write for a variant owned by a newer campaign",
+    "S9-retry-failed-route [POLICY-DEPENDENT]: no Shopify write for a variant owned by a newer campaign",
     protectedWrites.length === 0,
     protectedWrites.length === 0
-      ? "route respected ownership (unexpected — route has no gate)"
-      : `REGRESSION: route wrote ${protectedWrites
+      ? "route wrote nothing for the taken variant (current policy: skip)"
+      : `OBSERVED (policy undecided): route re-applied ${protectedWrites
           .map((m) => m.price)
           .join(",")} to ${PROTECTED} (live was 620, newer campaign owns it)`,
+  );
+
+  // =======================================================================
+  // UNRECORDED WRITE — this is the unambiguous S9 finding.
+  // The route mutates Shopify but writes NO PriceHistory row, so the change is
+  // invisible to Campaign History and to every ownership/supersession lookup.
+  // Unlike the policy question above, this needs no policy call to be a defect:
+  // a price write that leaves no ledger row cannot be reverted, audited, or
+  // superseded. Expected to FAIL before the fix.
+  // =======================================================================
+  const historyCountAfter = await prisma.priceHistory.count({
+    where: { shop: SHOP, variantId: LEGIT },
+  });
+  const legitWrites = shopify.legacyMutations.filter(
+    (m) => m.variantId === LEGIT_GID,
+  );
+  check(
+    "S9-unrecorded-write: route's Shopify write must produce a PriceHistory row",
+    historyCountAfter > historyRowsBeforeS9,
+    historyCountAfter > historyRowsBeforeS9
+      ? `PriceHistory rows for ${LEGIT}: ${historyRowsBeforeS9} -> ${historyCountAfter} (recorded)`
+      : `UNRECORDED WRITE: route wrote ${legitWrites.map((m) => m.price).join(",") || "nothing"} for ${LEGIT} but PriceHistory count is unchanged (${historyRowsBeforeS9} -> ${historyCountAfter}) — the price change leaves no ledger row`,
   );
 
   const reportsSkip =
@@ -1418,10 +1464,7 @@ async function scenario9() {
   );
 
   // CONTROL: the harness must capture a LEGITIMATE retry write, otherwise the
-  // two assertions above could pass vacuously.
-  const legitWrites = shopify.legacyMutations.filter(
-    (m) => m.variantId === LEGIT_GID,
-  );
+  // assertions above could pass vacuously. `legitWrites` is defined above.
   check(
     "S9-control: mock captures a legitimate retry write (harness proof)",
     legitWrites.length === 1 && legitWrites[0].price === 310,
@@ -1770,7 +1813,13 @@ async function scenario14() {
     "\n=== SCENARIO 14: forced interleaving — publish during a paused revert ===",
   );
   console.log(
-    "    (EXPECTED TO FAIL: the revert path holds no lock and does not re-check ownership before writing)",
+    "    (EXPECTED TO PASS after Stage 5a. Pre-fix this failed: the revert held no",
+  );
+  console.log(
+    "     lock and did not re-check before writing, so the paused-in publish was",
+  );
+  console.log(
+    "     overwritten. Post-fix the write is never issued.)",
   );
 
   const shopify = makeMockAdmin();
@@ -1786,7 +1835,7 @@ async function scenario14() {
   const bPrice = 150;
   let resumeRevert = null;
   let hookReached = false;
-  let resumedUsedPrefetchedLivePrice = null;
+  let storefrontPriceAtResume = null;
   let hookCalls = 0;
   const writesBefore = shopify.mutations.length;
 
@@ -1827,7 +1876,7 @@ async function scenario14() {
     // shows the revert wrote 100 despite the storefront already being at 150.
     await new Promise((resolve) => {
       resumeRevert = () => {
-        resumedUsedPrefetchedLivePrice = shopify.getLivePrice(VARIANT);
+        storefrontPriceAtResume = shopify.getLivePrice(VARIANT);
         resolve();
       };
     });
@@ -1862,40 +1911,47 @@ async function scenario14() {
   //                                           "[REVERT] variant decision" block above:
   //                                           oldPrice=100, campaignPrice=120, currentPrice=120)
   //   (c) final stored price                = what actually landed (100)
+  console.log(`  S14 price trace:`);
   console.log(
-    `  S14 price trace:`,
+    `    (a) storefront at resume        : ${storefrontPriceAtResume}  <- B's published price, already live`,
   );
   console.log(
-    `    (a) fake Shopify live at resume : ${resumedUsedPrefetchedLivePrice}  <- B's published price (storefront)`,
+    `    (b) pre-fetch currentPrice      : 120  <- revert's pre-fetched value, read BEFORE the row loop`,
   );
   console.log(
-    `    (b) revert decision currentPrice: 120  <- revert's OWN pre-fetched value, read before the row loop`,
+    `    (b) campaignPrice               : 120  <- matched the stale pre-fetch, so the coarse guard passed`,
   );
   console.log(
-    `    (b) revert decision campaignPrice: 120  <- matches, so decideRestore returned "restore"`,
+    `    (b) oldPrice (restore target)   : 100  <- what a blind restore would write`,
   );
   console.log(
-    `    (b) revert decision oldPrice      : 100  <- what the revert then wrote`,
-  );
-  console.log(
-    `    (c) final stored price          : ${finalPrice}  <- A overwrote B`,
+    `    (c) final stored price          : ${finalPrice}  <- must remain ${bPrice} (B's), not 100`,
   );
 
+  // Stage 5a changed the EXPECTED shape here. The hook still fires exactly once
+  // (the row reaches the pre-write stage), but the freshness re-check now runs
+  // AFTER the hook and BEFORE the mutation — so a publish that committed during
+  // the pause is detected and the Shopify write is never issued. Pre-fix this
+  // pair read (1, 1); post-fix it must read (1, 0). The hook/write counter
+  // discipline still holds: every hook call that produced a write is counted,
+  // and a hook call that was correctly blocked produces no write.
   check(
-    "S14-hook: exactly one hook call for the one attempted write",
+    "S14-hook: exactly one hook call (the row reached the pre-write stage)",
     hookCalls === 1,
     `hookCalls=${hookCalls} (expected 1)`,
   );
   check(
-    "S14-write: exactly one Shopify write issued by the revert",
-    revertWrites === 1,
-    `revertWrites=${revertWrites} (expected 1)`,
+    "S14-write: the re-check must BLOCK the write (zero Shopify writes)",
+    revertWrites === 0,
+    revertWrites === 0
+      ? "no write issued — the interleaved publish was detected before mutating"
+      : `revertWrites=${revertWrites} (expected 0): the revert wrote over the newer owner`,
   );
   check(
     "S14-latest-owner-wins: final price must be B's, not A's stale restore target",
     finalPrice === bPrice,
     finalPrice === bPrice
-      ? "interleaving serialised correctly (a lock was taken)"
+      ? "B's price survived — the revert was blocked before writing (no lock; the write was never issued)"
       : `BUG: A's revert overwrote B's publish — final=${finalPrice}, expected=${bPrice} (A's restore target was 100)`,
   );
 }
@@ -1920,10 +1976,16 @@ async function scenario14() {
 // publish; only the live price can.
 async function scenario15() {
   console.log(
-    "\n=== SCENARIO 15: ownership-only re-check is insufficient (in-flight publish) ===",
+    "\n=== SCENARIO 15: pre-write re-check must catch an IN-FLIGHT publish ===",
   );
   console.log(
-    "    (EXPECTED TO FAIL: ownership is re-checked in my Stage 5 plan, but this proves it is not sufficient without a live-price recheck)",
+    "    (EXPECTED TO PASS after Stage 5a. Pre-fix this failed, and it is the test",
+  );
+  console.log(
+    "     that proves an ownership-only re-check would be insufficient: at write",
+  );
+  console.log(
+    "     time the ledger still names A, so only the fresh LIVE PRICE can catch it.)",
   );
 
   const shopify = makeMockAdmin();
@@ -1969,18 +2031,12 @@ async function scenario15() {
       resumeRevert = resolve;
     });
 
-    // (3) Only AFTER resume does B's ledger write land — i.e. too late to save
-    // the revert, which has already decided and written by then.
-    await recordSuccessfulPriceChangeS14Call({
-      shop: SHOP,
-      campaignId: "camp-s15-b",
-      productId: "gid://shopify/Product/1",
-      variantId: VARIANT,
-      oldPrice: 120,
-      newPrice: bPrice,
-      batchId: "batch-s15-b",
-      completedAt: new Date(),
-    });
+    // NOTE: B's ledger write is deliberately NOT performed here. Doing it inside
+    // the hook would land it BEFORE the revert's Stage 5a ownership re-check,
+    // which would let check (b) catch this scenario and defeat the test's whole
+    // purpose. B's ledger write is issued by the caller AFTER `revertPromise`
+    // settles, so at re-check time the ledger genuinely still names A — the
+    // stale-ownership state that only a live-price check can see.
   });
 
   try {
@@ -2005,6 +2061,20 @@ async function scenario15() {
   } finally {
     setRevertBeforeWriteHook(null);
   }
+
+  // B's ledger write lands only NOW — after the revert has fully finished. This
+  // is what makes S15 the "in-flight publish" case: throughout the revert's
+  // re-check, the DB still named Campaign A as the effective owner.
+  await recordSuccessfulPriceChangeS14Call({
+    shop: SHOP,
+    campaignId: "camp-s15-b",
+    productId: "gid://shopify/Product/1",
+    variantId: VARIANT,
+    oldPrice: 120,
+    newPrice: bPrice,
+    batchId: "batch-s15-b",
+    completedAt: new Date(),
+  });
 
   const finalPrice = shopify.getLivePrice(VARIANT);
   const revertWrites = shopify.mutations.length - writesBefore;
@@ -2037,6 +2107,21 @@ async function scenario15() {
       (liveAtResume === bPrice && freshOwnerAtResume === "camp-s15-a"
         ? " — precondition met"
         : " — PRECONDITION NOT MET, scenario is inconclusive"),
+  );
+  // Hook/write discipline post-fix: the row reaches the pre-write stage (hook
+  // fires once) but the freshness re-check detects the in-flight publish and the
+  // Shopify write is never issued. Pre-fix this pair was (1, 1).
+  check(
+    "S15-hook: exactly one hook call (the row reached the pre-write stage)",
+    hookCalls === 1,
+    `hookCalls=${hookCalls} (expected 1)`,
+  );
+  check(
+    "S15-write: the re-check must BLOCK the write (zero Shopify writes)",
+    revertWrites === 0,
+    revertWrites === 0
+      ? "no write issued — the in-flight publish was detected before mutating"
+      : `revertWrites=${revertWrites} (expected 0): the revert wrote over the newer owner`,
   );
   check(
     "S15-live-price-guard-required: final price must be B's, not A's stale restore target",
@@ -2096,33 +2181,56 @@ try {
   console.log("");
   console.log("EXPECTED PRE-FIX RESULT (Stage 3 + Stage 4):");
   console.log("  S1-S8   PASS  (existing behaviour, unchanged)");
-  console.log("  S9      reached-handler PASS; control PASS; ownership assertions are");
-  console.log("          then decided by what the ROUTE actually writes");
-  console.log("          - S9-no-unknown-queries    : harness integrity (must PASS)");
-  console.log("          - S9-reached-handler       : PASS proves the billing seed worked");
-  console.log("            and the variant loop actually ran");
-  console.log("          - S9-control               : must PASS — a 310 write for var-s9-legit.");
-  console.log("            If the route writes 500 for var-s9-protected, the defect is PROVEN.");
-  console.log("            If not, the S9 finding is NOT reproduced and must be withdrawn.");
+  console.log("  S9      mixed — 2 harness checks (must PASS) + 3 findings");
+  console.log("          HARNESS INTEGRITY (must PASS; a FAIL here invalidates S9):");
+  console.log("            - S9-reached-handler        : billing seed worked and the");
+  console.log("              variant loop actually ran");
+  console.log("            - S9-no-unknown-queries     : mock classified every query");
+  console.log("            - S9-control                : mock captured the legit 310 write");
+  console.log("          FINDINGS:");
+  console.log("            - S9-unrecorded-write       : FAIL expected. The route writes to");
+  console.log("              Shopify but creates NO PriceHistory row — the change is invisible");
+  console.log("              to Campaign History and to every ownership lookup. UNAMBIGUOUS.");
+  console.log("            - S9-retry-failed-response  : FAIL expected. Response has no");
+  console.log("              skip/protected field, so a skip is indistinguishable from a drop.");
+  console.log("            - S9-retry-failed-route     : POLICY-DEPENDENT, not a proven bug.");
+  console.log("              This route is a PUBLISH-type path (re-applies StagedPrice),");
+  console.log("              so the revert gate does not apply. Whether it should refuse to");
+  console.log("              re-apply a staged value a newer campaign now owns is undecided.");
   console.log("  S10     PASS  (worker restores via revertCampaignPrices)");
   console.log("  S11     PASS  (per-variant ownership honoured)");
   console.log("  S12     PASS  (stale snapshot flagged by drift)");
   console.log("  S13     PASS  (double expiry idempotent)");
-  console.log("  S14     FAIL x1 (+ hook/write counters must both read 1)");
-  console.log("          - S14-hook / S14-write  : PASS expected (1 and 1)");
-  console.log("          - S14-latest-owner-wins : the revert path takes no lock");
-  console.log("            and does not re-check ownership before writing, so a");
-  console.log("            publish committed during the pause is overwritten");
-  console.log("  S15     FAIL x1 (in-flight publish)");
-  console.log("          - S15-precondition        : PASS expected — B's Shopify write landed");
-  console.log("            while B's ledger write had NOT, so ownership still names A");
-  console.log("          - S15-live-price-guard-required : FAIL expected — proves an");
-  console.log("            ownership-only re-check is INSUFFICIENT; Stage 5 must also");
-  console.log("            re-fetch the live price immediately before the write");
+  console.log("  S14     PASS expected after Stage 5a (completed publish during pause)");
+  console.log("          - S14-hook                : hookCalls=1 — the row reached the");
+  console.log("            pre-write stage");
+  console.log("          - S14-write               : revertWrites=0 — the re-check blocked");
+  console.log("            the write. NOTE: pre-Stage-5a this pair read (1, 1) and the");
+  console.log("            write went through.");
+  console.log("          - S14-latest-owner-wins   : PASS — B's price survived. Caught by");
+  console.log("            check (a), the fresh live price (foundAtRecheck=150 vs");
+  console.log("            foundAtPrefetch=120). NO LOCK WAS TAKEN; the write was");
+  console.log("            simply never issued.");
+  console.log("  S15     PASS expected after Stage 5a (in-flight publish)");
+  console.log("          - S15-precondition                : B's Shopify write landed while");
+  console.log("            B's ledger write had NOT, so ownership still names A");
+  console.log("          - S15-hook / S15-write            : hookCalls=1, revertWrites=0 —");
+  console.log("            the row reached the write stage and the re-check blocked it");
+  console.log("          - S15-live-price-guard-required   : PASS — this is the test that");
+  console.log("            proves an ownership-only re-check is INSUFFICIENT; only the");
+  console.log("            fresh live price can see an in-flight publish");
   console.log("");
   console.log("INTERPRETATION:");
-  console.log("  Any FAIL here is the evidence Stage 5 needs. A PASS on S9 or S14");
-  console.log("  would mean the finding is wrong, not that the bug is fixed.");
+  console.log("  S14/S15 PASS = the Stage 5a pre-write re-check closes the interleaving");
+  console.log("  race. S15 is the load-bearing test: at re-check time the ledger still");
+  console.log("  named the OLD campaign as owner, so only the fresh live price could");
+  console.log("  detect the in-flight publish.");
+  console.log("  Remaining FAILs (S9) are findings, not regressions:");
+  console.log("    - S9-unrecorded-write : a real defect (write with no ledger row).");
+  console.log("    - S9-retry-failed-response : format gap; the response cannot express");
+  console.log("      a skip. Needs a fix-side contract before it can pass.");
+  console.log("    - S9-retry-failed-route : POLICY-DEPENDENT, not a proven bug. A");
+  console.log("      publish-type path is not covered by the revert gate.");
   console.log("=".repeat(70));
 
   // Non-zero exit when any check fails, so CI and the .cmd runner reflect it.
