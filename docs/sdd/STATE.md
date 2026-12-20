@@ -9,20 +9,29 @@
 - No commits, pushes or merges unless the human says so. One commit per phase.
 - Invariant: an older operation must never silently overwrite a newer price decision.
 
-## Branch
-fix/ownership-gates on main 890f6f4. Nothing pushed.
-857df7c baseline (Tasks 1-3 + processExpiredWindow extraction); 49b243d revert test hook;
-c3cd1d3 tests S9-S15.
-Stage 5a (per-row live-price + ownership re-check, revert.server.ts): [UNCOMMITTED | COMMITTED <hash>]
-Backup: revert-5a.patch (untracked).
+## Branch: fix/ownership-gates (local only, nothing pushed), based on main 890f6f4
+857df7c  Tasks 1-3 baseline + processExpiredWindow extraction (pure move)
+49b243d  setRevertBeforeWriteHook (test hook, no-op by default)
+c3cd1d3  tests S9-S15, pre-fix evidence
+2161aaa  Stage 5a: per-row pre-write re-check (live price + ownership), revert.server.ts
+6f4a99d  tests updated for 5a (S14/S15 expect pass), syntax-gate support files
+a7fef75  SDD notes
+b04c210  Change 001 proposal approved
 
-## Verified by human-run output
-tsc clean; eslint 0 errors on revert.server.ts; suite S1-S8, S10-S15 pass;
-S9 has 3 known failing findings.
+## Verified by human-run output (tree at b04c210's code)
+- tsc clean; eslint 0 errors on revert.server.ts (project lint: 0 errors, 203 warnings).
+- Suite: 53 PASS, 3 FAIL, 16 scenario blocks, exit 1. The 3 FAILs are the known S9 findings
+  (S9-retry-failed-route, S9-unrecorded-write, S9-retry-failed-response). Everything else passes.
 
 ## Open work, in order
-1. Commit 5a. 2. S16-S18 (tests only). 3. Change 001 (retry-failed). 4. Final tsc/lint/suite.
+1. Change 001: retire api.retry-failed.ts. Proposal:
+   docs/sdd/changes/001-retry-failed-ledger/001-retire-retry-failed/proposal.md
+   Stage A: delete route + regenerate .react-router (yarn run typecheck). Stage B: tests + docs.
+   Expected after: 0 FAIL, exit 0 (S9 removed, S9b added).
+2. S16-S18 (tests only): multi-row same product, in-flight publish on row 2, ownership re-check in isolation.
+3. Final verification: yarn run typecheck, lint, full suite.
 
 ## Pending human decisions
-publish-path overwrite policy; expiry restores baseline vs previous state;
-undo-price messaging; locale keys; lint-cleanup review (useSafeAppBridge, tabIndex).
+publish-path overwrite policy; expiry restores baseline vs previous state; undo-price messaging
+for superseded-only reverts; locale keys; review of lint cleanup (useSafeAppBridge try/catch removal,
+app.rules.tsx tabIndex); untrack .react-router (separate hygiene commit).
