@@ -27,7 +27,7 @@
 import { PrismaClient } from "@prisma/client";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 
 const prisma = new PrismaClient();
 
@@ -46,7 +46,6 @@ const revertModulePath = path.join(outDir, "revert.server.mjs");
 let revertCampaignPrices;
 let setRevertBeforeWriteHook;
 let workerModule;
-let retryFailedAction;
 try {
   const { build } = await import("esbuild");
   const { viteImportMetaGlob } = await import(
@@ -137,57 +136,6 @@ export default {};
   });
   workerModule = await import(pathToFileURL(workerModulePath).href);
 
-  // Bundle the legacy retry-failed ROUTE so S9 can invoke its action at the
-  // ENDPOINT layer. authenticate.admin is stubbed at the module boundary.
-  const retryFailedModulePath = path.join(outDir, "api.retry-failed.mjs");
-  await build({
-    entryPoints: [path.join(rootDir, "app", "routes", "api.retry-failed.ts")],
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    outfile: retryFailedModulePath,
-    external: ["@prisma/client", "prisma", "react-router"],
-    logLevel: "silent",
-    plugins: [
-      globPlugin,
-      {
-        name: "stub-shopify-server-for-route",
-        setup(b) {
-          b.onResolve({ filter: /shopify\.server$/ }, () => ({
-            path: "shopify-server-route-stub",
-            namespace: "route-stub",
-          }));
-          b.onLoad(
-            { filter: /.*/, namespace: "route-stub" },
-            () => ({
-              contents: `
-export const __routeAuth = { admin: null, shop: null };
-export function __setRouteAuth(admin, shop) {
-  __routeAuth.admin = admin;
-  __routeAuth.shop = shop;
-  if (typeof globalThis !== "undefined") {
-    globalThis.__pricePolishSetRouteAuth = __setRouteAuth;
-    globalThis.__pricePolishRouteAuthState = __routeAuth;
-  }
-}
-if (typeof globalThis !== "undefined") {
-  globalThis.__pricePolishSetRouteAuth = __setRouteAuth;
-  globalThis.__pricePolishRouteAuthState = __routeAuth;
-}
-export const authenticate = {
-  admin: async () => ({ session: { shop: __routeAuth.shop }, admin: __routeAuth.admin }),
-};
-export const unauthenticated = { admin: async () => ({ admin: __routeAuth.admin }) };
-export default {};
-`,
-              loader: "js",
-            }),
-          );
-        },
-      },
-    ],
-  });
-  retryFailedAction = (await import(pathToFileURL(retryFailedModulePath).href)).action;
 } catch (err) {
   console.error(
     "FATAL: could not bundle/Import revert.server.ts:",
@@ -205,9 +153,8 @@ export default {};
 function makeMockAdmin({ priceQueryFails = false } = {}) {
   const livePrices = new Map(); // gid -> price
   const mutations = []; // every productVariantsBulkUpdate attempted
-  const legacyMutations = []; // every productVariantUpdate attempted (legacy retry-failed)
   const allCalls = []; // { query, variables } for every graphql call
-  const unknownQueries = []; // queries the mock could not classify (asserted 0 in S9)
+  const unknownQueries = []; // queries the mock could not classify (diagnostic)
 
   const toGid = (id) =>
     id.startsWith("gid://")
@@ -250,55 +197,6 @@ function makeMockAdmin({ priceQueryFails = false } = {}) {
         });
       }
 
-      // Legacy single-variant mutation used by api.retry-failed.ts.
-      //
-      // CRITICAL: that route builds its mutation as an inline GraphQL STRING
-      // with the id and price interpolated (no `variables` argument), so
-      // `variables` arrives as undefined here. The mock must therefore parse the
-      // id and price OUT OF THE QUERY TEXT, or the route's write is invisible
-      // and S9's control cannot prove the harness captures real writes.
-      if (query.includes("productVariantUpdate")) {
-        let id = null;
-        let price = null;
-
-        // Inline form: productVariantUpdate(input: { id: "gid://...", price: "123.45" })
-        const inline = /productVariantUpdate\s*\(\s*input\s*:\s*\{[^}]*?id\s*:\s*"([^"]+)"[^}]*?price\s*:\s*"([^"]+)"/s.exec(
-          query,
-        );
-        if (inline) {
-          id = inline[1];
-          price = inline[2];
-        } else {
-          // Variables form (not used by current callers, kept for robustness).
-          const v = variables?.variant ?? variables;
-          id = v?.id ?? variables?.id ?? null;
-          price = v?.price ?? variables?.price ?? null;
-        }
-
-        if (id == null || price == null) {
-          // A productVariantUpdate we cannot read is a HARNESS failure, not a
-          // product finding — record it so S9 fails loudly instead of passing
-          // vacuously on a phantom "no write" result.
-          unknownQueries.push(query.slice(0, 120));
-          throw new Error(
-            "Mock admin: productVariantUpdate present but id/price unparseable: " +
-              query.slice(0, 120),
-          );
-        }
-
-        const num = Number(price);
-        legacyMutations.push({ variantId: toGid(id), price: num });
-        livePrices.set(toGid(id), num);
-        return jsonResponse({
-          data: {
-            productVariantUpdate: {
-              productVariant: { id: toGid(id), price: String(price) },
-              userErrors: [],
-            },
-          },
-        });
-      }
-
       if (query.includes("productVariant(id:")) {
         return jsonResponse({
           data: {
@@ -329,7 +227,6 @@ function makeMockAdmin({ priceQueryFails = false } = {}) {
     admin,
     livePrices,
     mutations,
-    legacyMutations,
     allCalls,
     unknownQueries,
     toGid,
@@ -426,31 +323,6 @@ async function revertWithCounts(label, shopify, args) {
     return r;
   });
   return result;
-}
-
-// ---------------------------------------------------------------------------
-// 5. Billing fixture for S9.
-//
-// requireActiveBilling (app/utils/billing-protection.server.ts) reads exactly
-// two things from the Subscription row: `shop` and `status`. It calls
-// getSubscriptionStatus(), which selects ONLY { status }, and treats a missing
-// row as BILLING_UNKNOWN (403) BEFORE the route reaches its variant loop.
-//
-// The seeded status is NOT a guess: ACTIVE_STATUSES = new Set(["active",
-// "trialing", "free"]) (billing-status.server.ts:15) and
-// normalizeBillingStatus maps the literal "active" to "active" (:28).
-// `plan` is only read for a free-plan warning log; its value has no effect on
-// the guard, so "basic" is a label with no behavioural meaning.
-async function seedActiveSubscription() {
-  await prisma.subscription.create({
-    data: { shop: SHOP, plan: "basic", status: "active" },
-  });
-}
-
-async function deleteSubscription() {
-  await prisma.subscription.deleteMany({
-    where: { shop: SHOP },
-  });
 }
 
 // Forwarder used by S14 so the writer call reads naturally at the call site.
@@ -1208,267 +1080,130 @@ async function scenario8() {
 }
 
 // ===========================================================================
-// SCENARIO 9 — legacy retry-failed ROUTE must honour the ownership gate (Task 3)
+// SCENARIO 9b — static guard: Shopify price-write mutations live ONLY in the
+// approved price-write paths (docs/sdd/specs/price-write-paths.md).
 // ===========================================================================
-// EXPECTED TO FAIL. api.retry-failed.ts writes `productVariantUpdate` directly
-// from StagedPrice.stagedPrice with NO ownership check, NO supersession and NO
-// PriceHistory row. Invoking the route's action at the ENDPOINT layer proves it:
-//
-//   [FAIL] S9-retry-failed-route: no Shopify write for a variant owned by a
-//          newer campaign -> "REGRESSION: route wrote 500 to var-s9-protected"
-//   [FAIL] S9-retry-failed-response: response reports the skipped variant ->
-//          "response has no skip/protected field for var-s9-protected"
-//   [PASS] S9-control: mock captures a legitimate retry write (harness proof)
-async function scenario9() {
-  console.log(
-    "\n=== SCENARIO 9: legacy retry-failed ROUTE — unrecorded write (publish-type path) ===",
-  );
-  console.log(
-    "    (EXPECTED: S9-unrecorded-write FAILS — a real defect. The route is a",
-  );
-  console.log(
-    "     PUBLISH-type path (re-applies StagedPrice), so the revert gate does not",
-  );
-  console.log(
-    "     apply and its 'writes over a newer owner' result is POLICY-DEPENDENT,",
-  );
-  console.log(
-    "     not a proven bug. Harness checks must PASS.)",
-  );
+// Replaces S9 (api.retry-failed.ts was retired in Change 001). A new price-write
+// path must arrive with a spec; this guard fails when one appears without it.
+const PRICE_WRITE_ALLOWLIST = [
+  "app/routes/api.push-storefront.ts",
+  "app/routes/api.bulk-price.ts",
+  "app/utils/worker.server.ts",
+  "app/utils/revert.server.ts",
+];
+const PRICE_WRITE_MUTATIONS = [
+  "productVariantUpdate",
+  "productVariantsBulkUpdate",
+  "productUpdate",
+  "productSet",
+  "bulkOperationRunMutation",
+];
 
-  const shopify = makeMockAdmin();
-  const PROTECTED = "var-s9-protected";
-  const LEGIT = "var-s9-legit";
-  const PROTECTED_GID = `gid://shopify/ProductVariant/${PROTECTED}`;
-  const LEGIT_GID = `gid://shopify/ProductVariant/${LEGIT}`;
-
-  // Seed an ACTIVE Subscription row so requireActiveBilling() returns null and
-  // the route reaches its variant loop. Without it the route 403s with
-  // BILLING_UNKNOWN and this scenario proves nothing (the earlier invalid run).
-  // Deleted in the finally below — no row is left behind.
-  await seedActiveSubscription();
-
-  await seedCampaign("camp-s9", "S9 retry-failed legacy route");
-
-  // The newer campaign owns var-s9-protected at 620.
-  await prisma.priceHistory.create({
-    data: {
-      shop: SHOP,
-      campaignId: "camp-s9-newer",
-      productId: "gid://shopify/Product/1",
-      variantId: PROTECTED,
-      oldPrice: 600,
-      newPrice: 620,
-      oldCompareAtPrice: null,
-      isManual: false,
-      batchId: "batch-s9-newer",
-      completedAt: new Date(Date.now() - 60_000),
-    },
-  });
-  shopify.setLivePrice(PROTECTED, 620);
-
-  // An ABANDONED staged row for the same variant, from before the newer
-  // campaign: exactly what the route re-applies blindly.
-  await prisma.stagedPrice.create({
-    data: {
-      shop: SHOP,
-      variantId: PROTECTED,
-      stagedPrice: 500,
-      originalPrice: 480,
-      campaignId: "camp-s9",
-      isManual: false,
-      productId: "gid://shopify/Product/1",
-    },
-  });
-
-  // A genuinely retryable variant: no newer owner — the route SHOULD write it.
-  shopify.setLivePrice(LEGIT, 300);
-  await prisma.stagedPrice.create({
-    data: {
-      shop: SHOP,
-      variantId: LEGIT,
-      stagedPrice: 310,
-      originalPrice: 300,
-      campaignId: "camp-s9",
-      isManual: false,
-      productId: "gid://shopify/Product/1",
-    },
-  });
-
-  // --- Invoke the ROUTE action at the endpoint layer ----------------------
-  const routeModule = await import(
-    pathToFileURL(path.join(outDir, "api.retry-failed.mjs")).href
-  );
-  // authenticate.admin() is served by the stub inlined into the route bundle,
-  // which registers its setter on globalThis at module-init time.
-  const setter =
-    routeModule.__setRouteAuth ?? globalThis.__pricePolishSetRouteAuth;
-  if (typeof setter !== "function") {
-    check(
-      "S9-harness: route auth seam available",
-      false,
-      "route bundle did not register __setRouteAuth on globalThis — the route action cannot be driven",
-    );
-    return;
-  }
-  setter(shopify.admin, SHOP);
-
-  const action = retryFailedAction ?? routeModule.action;
-  if (typeof action !== "function") {
-    check(
-      "S9-harness: route action exported",
-      false,
-      "api.retry-failed.mjs did not export `action`",
-    );
-    return;
-  }
-
-  // Baseline for the unrecorded-write assertion below: PriceHistory rows for the
-  // CONTROL variant before the route runs. The route is a publish-type path, so
-  // a correct implementation records a history row; an unchanged count means the
-  // Shopify write left no ledger row.
-  const historyRowsBeforeS9 = await prisma.priceHistory.count({
-    where: { shop: SHOP, variantId: LEGIT },
-  });
-
-  // Hook counter: the route is a revert-adjacent write path, so the same
-  // hookCalls === revertWrites discipline applies.
-  const writesBefore = shopify.mutations.length + shopify.legacyMutations.length;
-  let routeJson = null;
-  try {
-    const response = await withHookCounter(async ({ hookCalls }) => {
-      const r = await action({
-        request: new Request("http://localhost/api/retry-failed", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ failedItems: [PROTECTED, LEGIT] }),
-        }),
-      });
-      const writes =
-        shopify.mutations.length + shopify.legacyMutations.length - writesBefore;
-      console.log(
-        `  S9 hookCalls=${hookCalls()} (the route never calls revertCampaignPrices, so 0 is expected) | route writes=${writes}`,
-      );
-      return r;
-    });
-
-    // The route returns a Response; read the body once, here, inside the try so
-    // the subscription teardown below always runs regardless of outcome.
-    try {
-      routeJson = await response.json();
-    } catch {
-      routeJson = null;
+/**
+ * Pure function. `files` is [{ path, content }] with forward-slash paths
+ * relative to the repo root. Returns every "path:line (mutation)" found in a
+ * file that is NOT on the allowlist. An empty array means the guard passes.
+ */
+function checkMutationAllowlist(files, allowlist = PRICE_WRITE_ALLOWLIST) {
+  const allowed = new Set(allowlist);
+  const pattern = new RegExp(`\\b(${PRICE_WRITE_MUTATIONS.join("|")})\\b`);
+  const offenders = [];
+  for (const file of files) {
+    const filePath = String(file.path).replace(/\\/g, "/");
+    if (allowed.has(filePath)) continue;
+    const lines = String(file.content).split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = pattern.exec(lines[i]);
+      if (m) offenders.push(`${filePath}:${i + 1} (${m[1]})`);
     }
-  } finally {
-    // S9 is the only scenario that seeds a Subscription row; remove it even if
-    // the route throws, so the fixture cannot leak into later scenarios.
-    await deleteSubscription();
   }
+  return offenders;
+}
 
-  // --- S9-reached-handler gate -------------------------------------------
-  // Only the VARIANT LOOP produces `retried` and `stillFailed` (or the
-  // control's captured write). Absence of BILLING_UNKNOWN is NOT sufficient:
-  // any other short-circuit would also satisfy that. If the loop was never
-  // reached, the two ownership assertions below are vacuous and are REPORTED
-  // as such rather than silently passing.
-  const reachedHandler =
-    routeJson != null &&
-    (Object.prototype.hasOwnProperty.call(routeJson, "retried") ||
-      Object.prototype.hasOwnProperty.call(routeJson, "stillFailed") ||
-      shopify.legacyMutations.length > 0);
-  check(
-    "S9-reached-handler: route reached its variant loop (retried/stillFailed present, or a write recorded)",
-    reachedHandler,
-    reachedHandler
-      ? `handler reached (keys: ${routeJson ? Object.keys(routeJson).join(",") : "none"})`
-      : `route short-circuited before the variant loop — ownership assertions are VACUOUS (response: ${JSON.stringify(routeJson)})`,
-  );
+/** Reads app/**\/*.{ts,tsx,js,jsx,mjs}, skipping app/locales and node_modules. */
+function readAppSourceFiles() {
+  const appDir = path.join(rootDir, "app");
+  const out = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "locales" || entry.name === "node_modules") continue;
+        walk(full);
+      } else if (/\.(ts|tsx|js|jsx|mjs)$/.test(entry.name)) {
+        out.push({
+          path: path.relative(rootDir, full).split(path.sep).join("/"),
+          content: readFileSync(full, "utf8"),
+        });
+      }
+    }
+  };
+  walk(appDir);
+  return out;
+}
 
-  const responseJson = routeJson;
-
-  // --- Assertions --------------------------------------------------------
-  // Harness guard: the mock must have classified EVERY query it received.
-  // A nonzero count means the route emitted a shape the mock could not parse,
-  // so any "no write" conclusion below would be an artifact of the mock.
-  check(
-    "S9-no-unknown-queries: mock classified every query (harness integrity)",
-    shopify.unknownQueries.length === 0,
-    shopify.unknownQueries.length === 0
-      ? `all ${shopify.allCalls.length} queries classified`
-      : `mock could not classify ${shopify.unknownQueries.length} query/queries: ${shopify.unknownQueries[0]}`,
-  );
-
-  const protectedWrites = shopify.legacyMutations.filter(
-    (m) => m.variantId === PROTECTED_GID,
-  );
-
+async function scenario9b() {
   console.log(
-    `  Recorded legacy productVariantUpdate calls: ${
-      shopify.legacyMutations
-        .map((m) => `${m.variantId.split("/").pop()}@${m.price}`)
-        .join(", ") || "(none)"
-    }`,
-  );
-  console.log(`  Response: ${JSON.stringify(responseJson)}`);
-
-  // POLICY-DEPENDENT (not decided): api.retry-failed.ts is a PUBLISH-type path
-  // — it re-applies StagedPrice rows — not a restore path, so it is NOT covered
-  // by the revert gate. Whether a publish-type path should refuse to re-apply a
-  // staged value that a newer campaign has since taken ownership of is an open
-  // policy question, not an established defect. The assertion is kept so the
-  // current behaviour is visible and cannot drift silently, but it is labelled
-  // policy-dependent: a FAIL here is an observation, not a proven bug.
-  check(
-    "S9-retry-failed-route [POLICY-DEPENDENT]: no Shopify write for a variant owned by a newer campaign",
-    protectedWrites.length === 0,
-    protectedWrites.length === 0
-      ? "route wrote nothing for the taken variant (current policy: skip)"
-      : `OBSERVED (policy undecided): route re-applied ${protectedWrites
-          .map((m) => m.price)
-          .join(",")} to ${PROTECTED} (live was 620, newer campaign owns it)`,
+    "\n=== SCENARIO 9b: price-write mutations only in the approved allowlist (static guard) ===",
   );
 
-  // =======================================================================
-  // UNRECORDED WRITE — this is the unambiguous S9 finding.
-  // The route mutates Shopify but writes NO PriceHistory row, so the change is
-  // invisible to Campaign History and to every ownership/supersession lookup.
-  // Unlike the policy question above, this needs no policy call to be a defect:
-  // a price write that leaves no ledger row cannot be reverted, audited, or
-  // superseded. Expected to FAIL before the fix.
-  // =======================================================================
-  const historyCountAfter = await prisma.priceHistory.count({
-    where: { shop: SHOP, variantId: LEGIT },
-  });
-  const legitWrites = shopify.legacyMutations.filter(
-    (m) => m.variantId === LEGIT_GID,
+  // (1) Self-test: the guard must be able to FAIL. Feed it a fake offender and
+  //     a fake allowlisted file; no app file is edited.
+  const fakeFiles = [
+    {
+      path: "app/routes/api.fake-offender.ts",
+      content: "const a = 1;\nawait admin.graphql(`mutation { productVariantUpdate(input: {}) }`);\n",
+    },
+    {
+      path: "app\\routes\\api.fake-windows-path.ts",
+      content: "x\r\ny\r\nawait admin.graphql(`mutation { bulkOperationRunMutation }`);\r\n",
+    },
+    {
+      path: "app/utils/revert.server.ts", // allowlisted: must NOT be reported
+      content: "mutation productVariantsBulkUpdate(...)",
+    },
+    {
+      path: "app/routes/api.clean.ts", // no mutation, and a near-miss name
+      content: "const productUpdates = [];\n",
+    },
+  ];
+  const fakeResult = checkMutationAllowlist(fakeFiles);
+  check(
+    "S9b-selftest: guard reports a fake offender (proves it can fail)",
+    fakeResult.includes("app/routes/api.fake-offender.ts:2 (productVariantUpdate)") &&
+      fakeResult.includes("app/routes/api.fake-windows-path.ts:3 (bulkOperationRunMutation)"),
+    `reported=${JSON.stringify(fakeResult)}`,
   );
   check(
-    "S9-unrecorded-write: route's Shopify write must produce a PriceHistory row",
-    historyCountAfter > historyRowsBeforeS9,
-    historyCountAfter > historyRowsBeforeS9
-      ? `PriceHistory rows for ${LEGIT}: ${historyRowsBeforeS9} -> ${historyCountAfter} (recorded)`
-      : `UNRECORDED WRITE: route wrote ${legitWrites.map((m) => m.price).join(",") || "nothing"} for ${LEGIT} but PriceHistory count is unchanged (${historyRowsBeforeS9} -> ${historyCountAfter}) — the price change leaves no ledger row`,
-  );
-
-  const reportsSkip =
-    responseJson != null &&
-    (responseJson.skipped?.includes?.(PROTECTED) ||
-      responseJson.protected?.includes?.(PROTECTED) ||
-      responseJson.stillFailed?.includes?.(PROTECTED));
-  check(
-    "S9-retry-failed-response: response reports the skipped variant",
-    Boolean(reportsSkip),
-    reportsSkip
-      ? "response carries the skip"
-      : `response has no skip/protected field for ${PROTECTED} (keys: ${responseJson ? Object.keys(responseJson).join(",") : "none"})`,
+    "S9b-selftest: allowlisted files and near-miss names are not reported",
+    fakeResult.length === 2,
+    `reported ${fakeResult.length} offender(s) (expected exactly 2)`,
   );
 
-  // CONTROL: the harness must capture a LEGITIMATE retry write, otherwise the
-  // assertions above could pass vacuously. `legitWrites` is defined above.
+  // (2) Real scan of app/.
+  const files = readAppSourceFiles();
   check(
-    "S9-control: mock captures a legitimate retry write (harness proof)",
-    legitWrites.length === 1 && legitWrites[0].price === 310,
-    `legit writes=${legitWrites.map((m) => m.price).join(",") || "(none)"} (expected 310)`,
+    "S9b-scan-nonvacuous: the scan actually read the app source tree",
+    files.length >= 20,
+    `scanned ${files.length} files (expected >= 20)`,
+  );
+  const allowlistHits = files.filter(
+    (f) =>
+      PRICE_WRITE_ALLOWLIST.includes(f.path) &&
+      new RegExp(`\\b(${PRICE_WRITE_MUTATIONS.join("|")})\\b`).test(f.content),
+  );
+  check(
+    "S9b-detector-live: the detector matches real mutations in the allowlisted files",
+    allowlistHits.length >= 1,
+    `allowlisted files containing a mutation: ${allowlistHits.map((f) => f.path).join(", ") || "(none)"}`,
+  );
+  const offenders = checkMutationAllowlist(files);
+  check(
+    "S9b-allowlist: no price-write mutation outside the approved paths",
+    offenders.length === 0,
+    offenders.length === 0
+      ? "no offenders"
+      : `OFFENDERS (add a spec before adding a price-write path): ${offenders.join("; ")}`,
   );
 }
 
@@ -2160,7 +1895,7 @@ try {
   await scenario6();
   await scenario7();
   await scenario8();
-  await scenario9();
+  await scenario9b();
   await scenario10();
   await scenario11();
   await scenario12();
@@ -2179,58 +1914,16 @@ try {
     `  campaign A history        : status=${s1.campA.status}, Reverted=${s1.revertedCount}, Failed=${s1.failedCount}, Unrecoverable=${s1.unrecoverableCount}`,
   );
   console.log("");
-  console.log("EXPECTED PRE-FIX RESULT (Stage 3 + Stage 4):");
-  console.log("  S1-S8   PASS  (existing behaviour, unchanged)");
-  console.log("  S9      mixed — 2 harness checks (must PASS) + 3 findings");
-  console.log("          HARNESS INTEGRITY (must PASS; a FAIL here invalidates S9):");
-  console.log("            - S9-reached-handler        : billing seed worked and the");
-  console.log("              variant loop actually ran");
-  console.log("            - S9-no-unknown-queries     : mock classified every query");
-  console.log("            - S9-control                : mock captured the legit 310 write");
-  console.log("          FINDINGS:");
-  console.log("            - S9-unrecorded-write       : FAIL expected. The route writes to");
-  console.log("              Shopify but creates NO PriceHistory row — the change is invisible");
-  console.log("              to Campaign History and to every ownership lookup. UNAMBIGUOUS.");
-  console.log("            - S9-retry-failed-response  : FAIL expected. Response has no");
-  console.log("              skip/protected field, so a skip is indistinguishable from a drop.");
-  console.log("            - S9-retry-failed-route     : POLICY-DEPENDENT, not a proven bug.");
-  console.log("              This route is a PUBLISH-type path (re-applies StagedPrice),");
-  console.log("              so the revert gate does not apply. Whether it should refuse to");
-  console.log("              re-apply a staged value a newer campaign now owns is undecided.");
-  console.log("  S10     PASS  (worker restores via revertCampaignPrices)");
-  console.log("  S11     PASS  (per-variant ownership honoured)");
-  console.log("  S12     PASS  (stale snapshot flagged by drift)");
-  console.log("  S13     PASS  (double expiry idempotent)");
-  console.log("  S14     PASS expected after Stage 5a (completed publish during pause)");
-  console.log("          - S14-hook                : hookCalls=1 — the row reached the");
-  console.log("            pre-write stage");
-  console.log("          - S14-write               : revertWrites=0 — the re-check blocked");
-  console.log("            the write. NOTE: pre-Stage-5a this pair read (1, 1) and the");
-  console.log("            write went through.");
-  console.log("          - S14-latest-owner-wins   : PASS — B's price survived. Caught by");
-  console.log("            check (a), the fresh live price (foundAtRecheck=150 vs");
-  console.log("            foundAtPrefetch=120). NO LOCK WAS TAKEN; the write was");
-  console.log("            simply never issued.");
-  console.log("  S15     PASS expected after Stage 5a (in-flight publish)");
-  console.log("          - S15-precondition                : B's Shopify write landed while");
-  console.log("            B's ledger write had NOT, so ownership still names A");
-  console.log("          - S15-hook / S15-write            : hookCalls=1, revertWrites=0 —");
-  console.log("            the row reached the write stage and the re-check blocked it");
-  console.log("          - S15-live-price-guard-required   : PASS — this is the test that");
-  console.log("            proves an ownership-only re-check is INSUFFICIENT; only the");
-  console.log("            fresh live price can see an in-flight publish");
-  console.log("");
-  console.log("INTERPRETATION:");
-  console.log("  S14/S15 PASS = the Stage 5a pre-write re-check closes the interleaving");
-  console.log("  race. S15 is the load-bearing test: at re-check time the ledger still");
-  console.log("  named the OLD campaign as owner, so only the fresh live price could");
-  console.log("  detect the in-flight publish.");
-  console.log("  Remaining FAILs (S9) are findings, not regressions:");
-  console.log("    - S9-unrecorded-write : a real defect (write with no ledger row).");
-  console.log("    - S9-retry-failed-response : format gap; the response cannot express");
-  console.log("      a skip. Needs a fix-side contract before it can pass.");
-  console.log("    - S9-retry-failed-route : POLICY-DEPENDENT, not a proven bug. A");
-  console.log("      publish-type path is not covered by the revert gate.");
+  console.log("EXPECTED RESULT (after Change 001, Stage 5a in place):");
+  console.log("  Every check PASSES and the exit code is 0. Any FAIL is a regression.");
+  console.log("  S1-S8   ownership, fetch-failure hotfix, supersession, retryFailedOnly revert");
+  console.log("  S9b     static guard: price-write mutations only in the approved allowlist");
+  console.log("          (the retry-failed route and old S9 were retired in Change 001;");
+  console.log("           S9 evidence is preserved in commit c3cd1d3)");
+  console.log("  S10-S13 worker expiry via processExpiredWindow (gate, overlap, stale, idempotent)");
+  console.log("  S14     completed publish during a paused revert: re-check blocks the write");
+  console.log("  S15     in-flight publish (Shopify write landed, ledger not yet): live-price");
+  console.log("          re-check blocks the write; proves an ownership-only check is insufficient");
   console.log("=".repeat(70));
 
   // Non-zero exit when any check fails, so CI and the .cmd runner reflect it.
