@@ -1,3 +1,4 @@
+Status: DONE (f31428e)
 # Change 001: retire api.retry-failed.ts
 Status: APPROVED (repo-wide grep done: no callers in app/; 60-day production-log check: [DONE/SKIPPED])
 

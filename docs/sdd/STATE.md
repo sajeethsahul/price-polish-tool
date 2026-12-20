@@ -1,3 +1,7 @@
+Add f31428e Change 001 and 17af962 price-write-paths spec to the commit list.
+Replace the verified-status block: 55 PASS, 0 FAIL, 16 scenario blocks, exit 0, typecheck clean.
+Replace the open-work list: 1. S16-S18 (tests only). 2. Final typecheck/lint/suite. 3. Pending decisions.
+Delete the line pointing at the old Change 001 proposal path.
 # Price Polish — handoff state (update when it changes)
 
 ## Rules for any AI agent
