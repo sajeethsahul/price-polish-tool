@@ -232,11 +232,12 @@ function toVariantGid(variantId: string) {
 }
 
 /**
- * TEST HOOK (Stage 4 interleaving test): invoked exactly once per revert row
- * that reaches the Shopify write, AFTER the ownership gate and BEFORE the
- * mutation. No-op in production (default null). Exists so tests can pause
- * the revert here and interleave a publish, forcing the
- * ownership-check-vs-write race. Must never be set by application code.
+ * TEST HOOK: invoked exactly once per revert row that is about to attempt a restore,
+ * i.e. after the ownership gate, the live-price drift check and the product lookup.
+ * It fires BEFORE the Stage 5a pre-write freshness re-check, so a hooked row can still
+ * be blocked by that re-check and never reach the Shopify write (hookCalls >= writes).
+ * No-op in production (default null). Exists so tests can pause the revert here and
+ * interleave a publish. Must never be set by application code.
  */
 export type RevertBeforeWriteHook = (record: {
   id: string;
