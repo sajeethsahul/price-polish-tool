@@ -1868,6 +1868,323 @@ async function scenario15() {
 }
 
 // ===========================================================================
+// SCENARIO 16 — multi-row revert on ONE product: every row gets its own fresh
+// live-price read (Stage 5a "no cache" design, pinned by a query count)
+// ===========================================================================
+async function scenario16() {
+  console.log(
+    "\n=== SCENARIO 16: three rows, one product — one fresh single-variant price read per restored row ===",
+  );
+  console.log(
+    "    (EXPECTED TO PASS. A per-product cache would make the fresh-query count 0, not 3.)",
+  );
+
+  const shopify = makeMockAdmin();
+  const VARS = ["var-s16-a", "var-s16-b", "var-s16-c"];
+  await seedCampaign("camp-s16", "S16 three variants on one product");
+  for (const v of VARS) {
+    await seedHistory("camp-s16", "batch-s16", 100, 120, { variantId: v });
+    shopify.setLivePrice(v, 120);
+  }
+
+  const callsBefore = shopify.allCalls.length;
+  const writesBefore = shopify.mutations.length;
+  let hookCallsSeen = 0;
+  const result = await withHookCounter(async ({ hookCalls }) => {
+    const r = await revertCampaignPrices({
+      admin: shopify.admin,
+      shop: SHOP,
+      campaignId: "camp-s16",
+    });
+    hookCallsSeen = hookCalls();
+    return r;
+  });
+  const revertWrites = shopify.mutations.length - writesBefore;
+
+  const priceQueries = shopify.allCalls
+    .slice(callsBefore)
+    .filter((c) => c.query.includes("GetCurrentVariantPrices"));
+  const prefetchQueries = priceQueries.filter(
+    (c) => (c.variables?.ids ?? []).length === VARS.length,
+  );
+  const freshQueries = priceQueries.filter(
+    (c) => (c.variables?.ids ?? []).length === 1,
+  );
+  const camp = await prisma.campaign.findFirst({
+    where: { id: "camp-s16", shop: SHOP },
+  });
+  const livePrices = VARS.map((v) => shopify.getLivePrice(v));
+  const anyRecheckBlocked = result.results.some((r) => r.recheckBlocked === true);
+
+  console.log(
+    `  S16 hookCalls=${hookCallsSeen} | revertWrites=${revertWrites} | price queries: ${prefetchQueries.length} pre-fetch (all ${VARS.length} ids) + ${freshQueries.length} fresh (1 id each)`,
+  );
+
+  check(
+    "S16-restored: all three rows restored, none failed or protected",
+    result.restoredCount === 3 && result.failedCount === 0 && result.supersededCount === 0,
+    `restored=${result.restoredCount}, failed=${result.failedCount}, superseded=${result.supersededCount}`,
+  );
+  check(
+    "S16-prices: every variant is back at its oldPrice (100)",
+    livePrices.every((p) => p === 100),
+    `live=${JSON.stringify(livePrices)}`,
+  );
+  check(
+    "S16-no-recheck-blocks: the re-check did not block any row on the happy path",
+    !anyRecheckBlocked,
+    anyRecheckBlocked ? "a row was recheckBlocked unexpectedly" : "no recheckBlocked rows",
+  );
+  check(
+    "S16-hook: one hook call and one Shopify write per restored row",
+    hookCallsSeen === 3 && revertWrites === 3,
+    `hookCalls=${hookCallsSeen}, revertWrites=${revertWrites} (expected 3 and 3)`,
+  );
+  check(
+    "S16-fresh-queries: exactly one fresh single-variant read per restored row (no cross-row reuse)",
+    prefetchQueries.length === 1 && freshQueries.length === 3,
+    `pre-fetch=${prefetchQueries.length} (expected 1), fresh=${freshQueries.length} (expected 3)`,
+  );
+  check(
+    "S16-campaign-status: a fully restored campaign is marked reverted",
+    camp?.status === "reverted",
+    `status=${camp?.status}`,
+  );
+}
+
+// ===========================================================================
+// SCENARIO 17 — in-flight publish on the SECOND row of a multi-row revert
+// ===========================================================================
+async function scenario17() {
+  console.log(
+    "\n=== SCENARIO 17: in-flight publish lands on the second row of a two-row revert ===",
+  );
+  console.log(
+    "    (EXPECTED TO PASS. Fails if fresh prices are cached across rows: the second row",
+  );
+  console.log(
+    "     would be judged against a price read before the first row was written.)",
+  );
+
+  const shopify = makeMockAdmin();
+  const VARS = ["var-s17-a", "var-s17-b"];
+  const bPrice = 150;
+  await seedCampaign("camp-s17", "S17 two variants on one product");
+  for (const v of VARS) {
+    await seedHistory("camp-s17", "batch-s17", 100, 120, { variantId: v });
+    shopify.setLivePrice(v, 120);
+  }
+
+  // The hook fires once per row about to be restored. On the SECOND call (whichever
+  // variant that is — row order is not guaranteed) a publish lands in Shopify but its
+  // ledger row does not exist yet (the in-flight window). The hook is synchronous and
+  // never throws: it runs inside the row's try, where a throw would be swallowed.
+  let hookCalls = 0;
+  let inflightVariant = null;
+  setRevertBeforeWriteHook((record) => {
+    hookCalls += 1;
+    if (hookCalls === 2) {
+      inflightVariant = record.variantId;
+      shopify.setLivePrice(record.variantId, bPrice);
+    }
+  });
+
+  const writesBefore = shopify.mutations.length;
+  let result;
+  try {
+    result = await revertCampaignPrices({
+      admin: shopify.admin,
+      shop: SHOP,
+      campaignId: "camp-s17",
+    });
+  } finally {
+    setRevertBeforeWriteHook(null);
+  }
+  const revertWrites = shopify.mutations.length - writesBefore;
+
+  const otherVariant = VARS.find((v) => v !== inflightVariant);
+  const blockedRow = result.results.find((r) => r.variantId === inflightVariant);
+  const histRows = await prisma.priceHistory.findMany({
+    where: { shop: SHOP, campaignId: "camp-s17" },
+    select: { variantId: true, revertStatus: true },
+  });
+  const statusOf = (v) => histRows.find((r) => r.variantId === v)?.revertStatus ?? null;
+  const camp = await prisma.campaign.findFirst({ where: { id: "camp-s17", shop: SHOP } });
+
+  console.log(`  S17 trace: in-flight publish landed on ${inflightVariant}; other row=${otherVariant}`);
+  console.log(
+    `    live(${otherVariant})=${shopify.getLivePrice(otherVariant)}  live(${inflightVariant})=${shopify.getLivePrice(inflightVariant)}  revertWrites=${revertWrites}`,
+  );
+
+  check(
+    "S17-precondition: the in-flight publish was applied while the second row was being processed",
+    hookCalls === 2 && inflightVariant !== null,
+    `hookCalls=${hookCalls}, inflightVariant=${inflightVariant}`,
+  );
+  check(
+    "S17-write: only the first row was written; the second was blocked before mutating",
+    revertWrites === 1,
+    revertWrites === 1
+      ? "one write (first row) — the in-flight row was not written"
+      : `revertWrites=${revertWrites} (expected 1): the second row was judged on a stale price`,
+  );
+  check(
+    "S17-first-row: the first row was restored to its oldPrice",
+    shopify.getLivePrice(otherVariant) === 100,
+    `live(${otherVariant})=${shopify.getLivePrice(otherVariant)} (expected 100)`,
+  );
+  check(
+    "S17-inflight-survives: the in-flight publish price is intact on the second row",
+    shopify.getLivePrice(inflightVariant) === bPrice,
+    shopify.getLivePrice(inflightVariant) === bPrice
+      ? `live(${inflightVariant})=${bPrice}`
+      : `BUG: revert overwrote the in-flight publish — live=${shopify.getLivePrice(inflightVariant)}, expected ${bPrice}`,
+  );
+  check(
+    "S17-row-result: the blocked row is reported as a re-check block, not as success or protected",
+    blockedRow?.success === false &&
+      blockedRow?.recheckBlocked === true &&
+      blockedRow?.superseded !== true &&
+      String(blockedRow?.error ?? "").includes("Price changed during revert"),
+    `success=${blockedRow?.success}, recheckBlocked=${blockedRow?.recheckBlocked}, superseded=${blockedRow?.superseded}, error=${String(blockedRow?.error ?? "").slice(0, 60)}`,
+  );
+  check(
+    "S17-counts: one restored, one failed, none protected",
+    result.restoredCount === 1 && result.failedCount === 1 && result.supersededCount === 0,
+    `restored=${result.restoredCount}, failed=${result.failedCount}, superseded=${result.supersededCount}`,
+  );
+  check(
+    "S17-ledger: first row reverted, blocked row failed, campaign partial",
+    statusOf(otherVariant) === "reverted" &&
+      statusOf(inflightVariant) === "failed" &&
+      camp?.status === "partial",
+    `${otherVariant}=${statusOf(otherVariant)}, ${inflightVariant}=${statusOf(inflightVariant)}, campaign=${camp?.status}`,
+  );
+}
+
+// ===========================================================================
+// SCENARIO 18 — ownership re-check in isolation: a publish that re-applies the
+// SAME price is invisible to the live-price check; only the ledger shows it
+// ===========================================================================
+async function scenario18() {
+  console.log(
+    "\n=== SCENARIO 18: ownership re-check in isolation (same-price publish lands mid-revert) ===",
+  );
+  console.log(
+    "    (EXPECTED TO PASS. Fails if the fresh ownership re-read is removed: the live price",
+  );
+  console.log(
+    "     still equals the campaign price, so the price check alone would authorize the write.)",
+  );
+
+  const shopify = makeMockAdmin();
+  const VARIANT_S18 = "var-s18-same";
+  await seedCampaign("camp-s18-a", "S18 campaign A (being reverted)");
+  await seedCampaign("camp-s18-b", "S18 campaign B (same price, published mid-revert)");
+    // A is seeded an hour old with no completedAt (a legacy-shaped row). Without the age gap,
+  // A's createdAt and B's completedAt can fall in the same millisecond and tie.
+  await seedHistory("camp-s18-a", "batch-s18-a", 100, 120, {
+  variantId: VARIANT_S18,
+  createdAt: new Date(Date.now() - 60 * 60 * 1000),
+});
+  shopify.setLivePrice(VARIANT_S18, 120);
+
+  let hookCalls = 0;
+  let hookError = null;
+  let priceAfterPublish = null;
+  setRevertBeforeWriteHook(async () => {
+    hookCalls += 1;
+    try {
+      // B re-applies the same price (120 -> 120). The storefront price does not move,
+      // so the fresh live-price check cannot see it; only B's ledger row can.
+      await recordSuccessfulPriceChangeS14Call({
+        shop: SHOP,
+        campaignId: "camp-s18-b",
+        productId: "gid://shopify/Product/1",
+        variantId: VARIANT_S18,
+        oldPrice: 120,
+        newPrice: 120,
+        batchId: "batch-s18-b",
+        completedAt: new Date(),
+      });
+      priceAfterPublish = shopify.getLivePrice(VARIANT_S18);
+
+    } catch (err) {
+      // Never throw from the hook (it would be swallowed as a row failure).
+      hookError = err;
+    }
+  });
+
+  const writesBefore = shopify.mutations.length;
+  let result;
+  try {
+    result = await revertCampaignPrices({
+      admin: shopify.admin,
+      shop: SHOP,
+      campaignId: "camp-s18-a",
+    });
+  } finally {
+    setRevertBeforeWriteHook(null);
+  }
+  const revertWrites = shopify.mutations.length - writesBefore;
+
+  const bRow = await prisma.priceHistory.findFirst({
+    where: { shop: SHOP, campaignId: "camp-s18-b" },
+    select: { id: true },
+  });
+  const aRow = await prisma.priceHistory.findFirst({
+    where: { shop: SHOP, campaignId: "camp-s18-a" },
+    select: { revertStatus: true },
+  });
+  const camp = await prisma.campaign.findFirst({ where: { id: "camp-s18-a", shop: SHOP } });
+  const row = result.results[0];
+
+  console.log(
+    `  S18 trace: live price after B's publish=${priceAfterPublish} (campaignPrice=120, so the price check passes); revertWrites=${revertWrites}`,
+  );
+
+  check(
+    "S18-precondition: B's same-price publish was recorded and the live price still equals the campaign price",
+    hookError === null && bRow !== null && priceAfterPublish === 120,
+    `hookError=${hookError ? String(hookError.message ?? hookError) : "none"}, bRow=${bRow ? "present" : "missing"}, live=${priceAfterPublish}`,
+  );
+  check(
+    "S18-hook: exactly one hook call",
+    hookCalls === 1,
+    `hookCalls=${hookCalls} (expected 1)`,
+  );
+  check(
+    "S18-write: the ownership re-check blocks the write (zero Shopify writes)",
+    revertWrites === 0,
+    revertWrites === 0
+      ? "no write issued — the ledger showed a newer owner"
+      : `revertWrites=${revertWrites} (expected 0): the revert overwrote B with A's old price`,
+  );
+  check(
+    "S18-price: B's price is intact",
+    shopify.getLivePrice(VARIANT_S18) === 120,
+    `live=${shopify.getLivePrice(VARIANT_S18)} (expected 120)`,
+  );
+  check(
+    "S18-row-result: reported as protected (superseded) and pointing at B's history row",
+    row?.superseded === true &&
+      row?.recheckBlocked !== true &&
+      bRow !== null &&
+      row?.supersededByHistoryId === bRow.id &&
+      result.supersededCount === 1 &&
+      result.restoredCount === 0 &&
+      result.failedCount === 0,
+    `superseded=${row?.superseded}, recheckBlocked=${row?.recheckBlocked}, by=${row?.supersededByHistoryId}, B=${bRow?.id}, counts restored=${result.restoredCount}/failed=${result.failedCount}/superseded=${result.supersededCount}`,
+  );
+  check(
+    "S18-ledger: A's row is superseded and campaign A is partial",
+    aRow?.revertStatus === "superseded" && camp?.status === "partial",
+    `A.revertStatus=${aRow?.revertStatus}, campaign=${camp?.status}`,
+  );
+}
+
+
+// ===========================================================================
 try {
   // Clean THIS run's rows, plus any leftovers from a previously crashed run
   // (Campaign.id is globally unique and fixed, so a crashed run would otherwise
@@ -1902,6 +2219,9 @@ try {
   await scenario13();
   await scenario14();
   await scenario15();
+  await scenario16();
+  await scenario17();
+  await scenario18();
 
   console.log("\n" + "=".repeat(70));
   console.log("SUMMARY");
