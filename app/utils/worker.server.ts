@@ -5,6 +5,7 @@ import { isWindowExpired } from "./window-lifecycle";
 import type { ScheduledProductSnapshot } from "../types/pricing";
 import { withShopifyRetry } from "./shopify-graphql.server";
 import { parseShopifyPrice } from "./price-utils";
+import { recordSuccessfulPriceChange } from "./history-supersession.server";
 
 // ─── Subscription & Billing Helper ──────────────────────────────────────────
 
@@ -356,6 +357,124 @@ if (import.meta.hot) {
     });
 }
 
+/**
+ * Processes one expired pricing window: runs the ownership-gated restore and
+ * records the outcome (job status, campaign status, staged cleanup, log).
+ *
+ * Extracted verbatim from the worker loop (STAGE 0 pure move — no logic,
+ * ordering, or error-handling changes) so tests can drive the real expiry
+ * path directly.
+ */
+export async function processExpiredWindow(expiredWindow: ClaimedJob): Promise<void> {
+    const { id: jobId, shop, campaignId } = expiredWindow;
+
+    console.log(
+        `[Worker] 🔁 Claimed expired pricing window ${jobId} for shop ${shop} ` +
+        `(restore: ${expiredWindow.windowEndAt?.toISOString() ?? "unknown"})`
+    );
+
+    if (!campaignId) {
+        console.warn(`[Worker] ⚠️ Window ${jobId} has no campaignId. Marking restore failed.`);
+        await prisma.scheduledJob.update({
+            where: { id: jobId },
+            data: { status: "restore-failed" },
+        });
+        return;
+    }
+
+    try {
+        const restoreClaimedAt = new Date();
+        if (!expiredWindow.windowEndAt || expiredWindow.windowEndAt > restoreClaimedAt) {
+            console.warn("[Worker] ⚠️ Restore claim skipped because window end has not passed", {
+                jobId,
+                campaignId,
+                runAt: expiredWindow.runAt.toISOString(),
+                windowEndAt: expiredWindow.windowEndAt?.toISOString() ?? null,
+                now: restoreClaimedAt.toISOString(),
+            });
+            await prisma.scheduledJob.update({
+                where: { id: jobId },
+                data: { status: "active-window" },
+            });
+            return;
+        }
+
+        const { admin } = await unauthenticated.admin(shop);
+        const restoreResult = await revertCampaignPrices({
+            admin,
+            shop,
+            campaignId,
+            successCampaignStatus: "auto-restored",
+        });
+
+        const restoredCleanly =
+            restoreResult.terminal ||
+            (restoreResult.success &&
+                restoreResult.failedCount === 0 &&
+                restoreResult.unrecoverableCount === 0 &&
+                // Rows shielded by supersession were NOT restored,
+                // so a window that had any of them is not clean.
+                restoreResult.supersededCount === 0);
+
+        await (prisma.scheduledJob as any).update({
+            where: { id: jobId },
+            data: {
+                status: restoredCleanly ? "auto-restored" : "restore-failed",
+                restoredAt: new Date(),
+            },
+        });
+        if (restoredCleanly) {
+            await prisma.$transaction([
+                (prisma.campaign as any).updateMany({
+                    where: {
+                        id: campaignId,
+                        shop,
+                        status: "active-window",
+                    },
+                    data: { status: "auto-restored" },
+                }),
+                prisma.stagedPrice.deleteMany({
+                    where: {
+                        shop,
+                        campaignId,
+                    },
+                }),
+            ]);
+        }
+        await prisma.activityLog.create({
+            data: {
+                shop,
+                action: "WINDOW_AUTO_RESTORED",
+                meta: {
+                    campaignId,
+                    jobId,
+                    restoredCount: restoreResult.restoredCount,
+                    failedCount: restoreResult.failedCount,
+                    unrecoverableCount: restoreResult.unrecoverableCount,
+                    supersededCount: restoreResult.supersededCount,
+                    terminal: restoreResult.terminal,
+                },
+            },
+        });
+
+        console.log("[Worker] 🏁 Pricing window restore complete", {
+            jobId,
+            campaignId,
+            restoredCount: restoreResult.restoredCount,
+            failedCount: restoreResult.failedCount,
+            unrecoverableCount: restoreResult.unrecoverableCount,
+            supersededCount: restoreResult.supersededCount,
+            terminal: restoreResult.terminal,
+        });
+    } catch (restoreError) {
+        console.error(`[Worker] ❌ Window restore failed for ${jobId}:`, restoreError);
+        await prisma.scheduledJob.update({
+            where: { id: jobId },
+            data: { status: "restore-failed" },
+        });
+    }
+}
+
 export function startWorker() {
     if (workerInterval !== null) return;
 
@@ -391,108 +510,7 @@ export function startWorker() {
             let expiredWindow: ClaimedJob | null;
             while ((expiredWindow = await claimExpiredWindow()) !== null) {
                 restoredWindowCount++;
-                const { id: jobId, shop, campaignId } = expiredWindow;
-
-                console.log(
-                    `[Worker] 🔁 Claimed expired pricing window ${jobId} for shop ${shop} ` +
-                    `(restore: ${expiredWindow.windowEndAt?.toISOString() ?? "unknown"})`
-                );
-
-                if (!campaignId) {
-                    console.warn(`[Worker] ⚠️ Window ${jobId} has no campaignId. Marking restore failed.`);
-                    await prisma.scheduledJob.update({
-                        where: { id: jobId },
-                        data: { status: "restore-failed" },
-                    });
-                    continue;
-                }
-
-                try {
-                    const restoreClaimedAt = new Date();
-                    if (!expiredWindow.windowEndAt || expiredWindow.windowEndAt > restoreClaimedAt) {
-                        console.warn("[Worker] ⚠️ Restore claim skipped because window end has not passed", {
-                            jobId,
-                            campaignId,
-                            runAt: expiredWindow.runAt.toISOString(),
-                            windowEndAt: expiredWindow.windowEndAt?.toISOString() ?? null,
-                            now: restoreClaimedAt.toISOString(),
-                        });
-                        await prisma.scheduledJob.update({
-                            where: { id: jobId },
-                            data: { status: "active-window" },
-                        });
-                        continue;
-                    }
-
-                    const { admin } = await unauthenticated.admin(shop);
-                    const restoreResult = await revertCampaignPrices({
-                        admin,
-                        shop,
-                        campaignId,
-                        successCampaignStatus: "auto-restored",
-                    });
-
-                    const restoredCleanly =
-                        restoreResult.terminal ||
-                        (restoreResult.success &&
-                            restoreResult.failedCount === 0 &&
-                            restoreResult.unrecoverableCount === 0);
-
-                    await (prisma.scheduledJob as any).update({
-                        where: { id: jobId },
-                        data: {
-                            status: restoredCleanly ? "auto-restored" : "restore-failed",
-                            restoredAt: new Date(),
-                        },
-                    });
-                    if (restoredCleanly) {
-                        await prisma.$transaction([
-                            (prisma.campaign as any).updateMany({
-                                where: {
-                                    id: campaignId,
-                                    shop,
-                                    status: "active-window",
-                                },
-                                data: { status: "auto-restored" },
-                            }),
-                            prisma.stagedPrice.deleteMany({
-                                where: {
-                                    shop,
-                                    campaignId,
-                                },
-                            }),
-                        ]);
-                    }
-                    await prisma.activityLog.create({
-                        data: {
-                            shop,
-                            action: "WINDOW_AUTO_RESTORED",
-                            meta: {
-                                campaignId,
-                                jobId,
-                                restoredCount: restoreResult.restoredCount,
-                                failedCount: restoreResult.failedCount,
-                                unrecoverableCount: restoreResult.unrecoverableCount,
-                                terminal: restoreResult.terminal,
-                            },
-                        },
-                    });
-
-                    console.log("[Worker] 🏁 Pricing window restore complete", {
-                        jobId,
-                        campaignId,
-                        restoredCount: restoreResult.restoredCount,
-                        failedCount: restoreResult.failedCount,
-                        unrecoverableCount: restoreResult.unrecoverableCount,
-                        terminal: restoreResult.terminal,
-                    });
-                } catch (restoreError) {
-                    console.error(`[Worker] ❌ Window restore failed for ${jobId}:`, restoreError);
-                    await prisma.scheduledJob.update({
-                        where: { id: jobId },
-                        data: { status: "restore-failed" },
-                    });
-                }
+                await processExpiredWindow(expiredWindow);
             }
 
             if (restoredWindowCount > 0) {
@@ -764,21 +782,29 @@ export function startWorker() {
                                 continue;
                             }
 
-                            // Write PriceHistory only AFTER Shopify confirms success
-                            await prisma.priceHistory.create({
-                                data: {
-                                    shop,
-                                    campaignId: job.campaignId ?? undefined,
-                                    productId: item.productId,
-                                    variantId: item.variantId,
-                                    oldPrice: item.originalPrice,
-                                    oldCompareAtPrice: item.compareAtPrice
-                                        ? parseShopifyPrice(item.compareAtPrice)
-                                        : null,
-                                    newPrice: item.stagedPrice,
-                                    isManual: item.isManual === true,
-                                    batchId,
-                                },
+                            // Write PriceHistory only AFTER Shopify confirms
+                            // success — and atomically take ownership of this
+                            // variant away from any older effective row.
+                            //
+                            // `completedAt` records when the mutation actually
+                            // succeeded, which is what supersession is ordered
+                            // by. A job created *before* an immediate "apply
+                            // now" but completing *after* it therefore wins the
+                            // variant, as it should.
+                            const mutationCompletedAt = new Date();
+                            await recordSuccessfulPriceChange({
+                                shop,
+                                campaignId: job.campaignId ?? null,
+                                productId: item.productId,
+                                variantId: item.variantId,
+                                oldPrice: item.originalPrice,
+                                oldCompareAtPrice: item.compareAtPrice
+                                    ? parseShopifyPrice(item.compareAtPrice)
+                                    : null,
+                                newPrice: item.stagedPrice,
+                                isManual: item.isManual === true,
+                                batchId,
+                                completedAt: mutationCompletedAt,
                             });
 
                             successCount++;

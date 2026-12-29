@@ -5,16 +5,6 @@ import { cors, handlePreflight } from "../utils/cors";
 import { resolveWindowLifecycleState } from "../utils/window-lifecycle";
 import type { ScheduledProductSnapshot } from "../types/pricing";
 
-type HistoryRow = {
-  variantId: string;
-  oldPrice: number;
-  newPrice: number;
-  batchId: string;
-  revertStatus: string | null;
-  revertFailureReason: string | null;
-  revertedAt: Date | null;
-};
-
 function toVariantGid(variantId: string) {
   return variantId.startsWith("gid://")
     ? variantId
@@ -559,7 +549,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
             ? "failed"
             : h.revertStatus === "unrecoverable"
               ? "unrecoverable"
-              : "pending";
+              : h.revertStatus === "superseded"
+                ? "superseded"
+                : "pending";
       const historicalRevertedFromPrice = Number.isFinite(h.newPrice) ? Number(h.newPrice) : null;
       const shouldUseHistoricalMovement = includeAllStatuses && operationalStatus === "reverted";
       const revertedFromPrice = shouldUseHistoricalMovement
@@ -585,6 +577,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     let revertedCount = history.filter((row) => row.revertStatus === "reverted").length;
     let failedCount = history.filter((row) => row.revertStatus === "failed").length;
     let unrecoverableCount = history.filter((row) => row.revertStatus === "unrecoverable").length;
+    const supersededCount = history.filter((row) => row.revertStatus === "superseded").length;
     const totalTrackedCount = history.length;
     const runtimeWindowState = campaign?.source === "schedule-window"
       ? resolveWindowLifecycleState({
@@ -632,6 +625,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         : rows,
       revertedCount,
       failedCount,
+      supersededCount,
       unrecoverableCount,
       totalTrackedCount,
       revertCompletedAt,

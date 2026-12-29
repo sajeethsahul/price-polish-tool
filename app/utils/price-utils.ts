@@ -20,7 +20,7 @@ export function parseShopifyPrice(
   if (!str) return 0;
 
   // Remove currency symbols, whitespace, and any other non-numeric characters
-  const cleaned = str.replace(/[^0-9.,\-]/g, "");
+  const cleaned = str.replace(/[^0-9.,-]/g, "");
 
   const lastComma = cleaned.lastIndexOf(",");
   const lastPeriod = cleaned.lastIndexOf(".");

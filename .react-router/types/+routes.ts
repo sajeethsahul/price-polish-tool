@@ -59,9 +59,6 @@ type Pages = {
   "/api/staging-price": {
     params: {};
   };
-  "/api/retry-failed": {
-    params: {};
-  };
   "/api/push-status": {
     params: {};
   };
@@ -138,7 +135,7 @@ type Pages = {
 type RouteFiles = {
   "root.tsx": {
     id: "root";
-    page: "/" | "/webhooks/app/subscriptions-update" | "/api/publish-lifecycle-action" | "/api/campaign-revert-preview" | "/api/window-lifecycle-action" | "/webhooks/app/scopes_update" | "/webhooks/app/uninstalled" | "/api/campaign-history" | "/api/schedule-history" | "/api/schedule-pricing" | "/api/push-storefront" | "/api/proxy/settings" | "/auth/session-token" | "/api/export-impact" | "/api/preview-price" | "/api/staging-price" | "/api/retry-failed" | "/api/push-status" | "/api/bulk-price" | "/api/onboarding" | "/api/undo-price" | "/api/feedback" | "/api/products" | "/api/billing" | "/api/metrics" | "/api/test-db" | "/api/health" | "/auth/login" | "/privacy" | "/auth/*" | "/app" | "/app/campaign-history" | "/app/additional" | "/app/settings" | "/app/billing" | "/app/preview" | "/app/welcome" | "/app/rules" | "/app/bulk" | "/app/help";
+    page: "/" | "/webhooks/app/subscriptions-update" | "/api/publish-lifecycle-action" | "/api/campaign-revert-preview" | "/api/window-lifecycle-action" | "/webhooks/app/scopes_update" | "/webhooks/app/uninstalled" | "/api/campaign-history" | "/api/schedule-history" | "/api/schedule-pricing" | "/api/push-storefront" | "/api/proxy/settings" | "/auth/session-token" | "/api/export-impact" | "/api/preview-price" | "/api/staging-price" | "/api/push-status" | "/api/bulk-price" | "/api/onboarding" | "/api/undo-price" | "/api/feedback" | "/api/products" | "/api/billing" | "/api/metrics" | "/api/test-db" | "/api/health" | "/auth/login" | "/privacy" | "/auth/*" | "/app" | "/app/campaign-history" | "/app/additional" | "/app/settings" | "/app/billing" | "/app/preview" | "/app/welcome" | "/app/rules" | "/app/bulk" | "/app/help";
   };
   "routes/webhooks.app.subscriptions-update.tsx": {
     id: "routes/webhooks.app.subscriptions-update";
@@ -199,10 +196,6 @@ type RouteFiles = {
   "routes/api.staging-price.ts": {
     id: "routes/api.staging-price";
     page: "/api/staging-price";
-  };
-  "routes/api.retry-failed.ts": {
-    id: "routes/api.retry-failed";
-    page: "/api/retry-failed";
   };
   "routes/api.push-status.ts": {
     id: "routes/api.push-status";
@@ -323,7 +316,6 @@ type RouteModules = {
   "routes/api.export-impact": typeof import("./app/routes/api.export-impact.ts");
   "routes/api.preview-price": typeof import("./app/routes/api.preview-price.ts");
   "routes/api.staging-price": typeof import("./app/routes/api.staging-price.ts");
-  "routes/api.retry-failed": typeof import("./app/routes/api.retry-failed.ts");
   "routes/api.push-status": typeof import("./app/routes/api.push-status.ts");
   "routes/api.bulk-price": typeof import("./app/routes/api.bulk-price.ts");
   "routes/api.onboarding": typeof import("./app/routes/api.onboarding.ts");

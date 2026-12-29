@@ -10,12 +10,6 @@ export type PricingRuleLike = {
   maxPrice?: number | null;
 };
 
-type LegacySignature = {
-  markup: number;
-  rounding: number;
-  charm: boolean;
-};
-
 function normalizeLegacy(markup: number, rounding: number, charm: boolean): PricingRuleLike {
   const direction = markup < 0 ? "decrease" : "increase";
   const endingOption = charm

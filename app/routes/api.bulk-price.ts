@@ -5,8 +5,8 @@ import { logActivity } from "../utils/activity.server";
 import { cors, handlePreflight } from "../utils/cors";
 import { applyLocaleFromSession, t } from "../utils/i18n";
 import { parseShopifyPrice } from "../utils/price-utils";
+import { recordSuccessfulPriceChange } from "../utils/history-supersession.server";
 
-const BATCH_SIZE = 50;
 const DELAY_MS = 300;
 
 // ================= LOADER =================
@@ -87,22 +87,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     let successCount = 0;
     let failedCount = 0;
     const failedItems: any[] = [];
+    const historyWriteFailures: string[] = [];
 
-    // ================= SAVE HISTORY =================
-    await prisma.priceHistory.createMany({
-      data: items.map((item: any) => ({
-        shop,
-        productId: item.productId ?? null,
-        variantId: item.variantId,
-        oldPrice: parseShopifyPrice(item.oldPrice),
-        oldCompareAtPrice: item.compareAtPrice
-          ? parseShopifyPrice(item.compareAtPrice)
-          : null,
-        newPrice: parseShopifyPrice(item.newPrice),
-        isManual: item.isManual || false,
-        batchId,
-      })),
-    });
+    // ================= HISTORY =================
+    // PriceHistory is written PER VARIANT only after Shopify confirms that
+    // variant's mutation succeeded (see the success branch of the push loop
+    // below). The previous implementation wrote every row up-front, before any
+    // Shopify call — so a mutation that FAILED still left a history row that
+    // looked like a successful, revertable price change, and reverting it would
+    // "restore" a price that was never set.
 
     // ================= GROUP PRODUCTS =================
     const productGroups: Record<string, any[]> = {};
@@ -153,6 +146,37 @@ export const action = async ({ request }: ActionFunctionArgs) => {
                 }))
               );
             } else {
+              // Shopify confirmed the mutation for this product's variants, so
+              // record history now — atomically claiming ownership of each
+              // variant away from any older effective row.
+              const mutationCompletedAt = new Date();
+              for (const v of variants as any[]) {
+                try {
+                  await recordSuccessfulPriceChange({
+                    shop,
+                    campaignId: null,
+                    productId,
+                    variantId: v.variantId,
+                    oldPrice: parseShopifyPrice(v.oldPrice),
+                    oldCompareAtPrice: v.compareAtPrice
+                      ? parseShopifyPrice(v.compareAtPrice)
+                      : null,
+                    newPrice: parseShopifyPrice(v.newPrice),
+                    isManual: v.isManual || false,
+                    batchId,
+                    completedAt: mutationCompletedAt,
+                  });
+                } catch (historyError: any) {
+                  // The price change is live on Shopify, so this is NOT a
+                  // mutation failure — but it is not silently swallowed either.
+                  // The variant is reported so the ledger gap is visible.
+                  historyWriteFailures.push(v.variantId);
+                  console.error(
+                    "[BULK] ⚠️ Price applied but PriceHistory could not be written",
+                    { shop, variantId: v.variantId, error: historyError?.message ?? historyError }
+                  );
+                }
+              }
               successCount += (variants as any[]).length;
             }
           } catch (error: any) {
@@ -193,6 +217,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           successCount,
           failedCount,
           failedItems,
+          historyWriteFailures,
           total: items.length,
           batchId,
           updatedAt: new Date().toISOString(),

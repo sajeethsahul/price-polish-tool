@@ -18,7 +18,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     return auth;
   }
 
-  const { admin, session, billing } = auth;
+  const { admin: _admin, session, billing } = auth;
 
   // ===============================
   // 💰 BILLING FLOW (SHOPIFY HANDLED)

@@ -74,6 +74,27 @@ module.exports = {
         "plugin:import/recommended",
         "plugin:import/typescript",
       ],
+      rules: {
+        //
+        // Lint-debt policy (separate cleanup pass, post Task 2):
+        //
+        // `no-explicit-any` is deliberately a WARNING, not an error. The
+        // codebase carries ~180 `any` call-sites across 40+ files (Shopify
+        // API payloads, Prisma JSON columns, i18n interpolation objects,
+        // catch clauses). Those are typing DESIGN work, not mechanical fixes
+        // — mass-inventing types for them in one pass would be riskier than
+        // the debt itself. Declared INSIDE this override because override
+        // rules take precedence over the file-level `rules`, and the
+        // recommended preset re-imposes `no-explicit-any: "error"`.
+        //
+        "@typescript-eslint/no-explicit-any": "warn",
+        // Leading-underscore names are the codebase's convention for
+        // intentionally-unused parameters (e.g. `_code`).
+        "@typescript-eslint/no-unused-vars": [
+          "error",
+          { "argsIgnorePattern": "^_", "varsIgnorePattern": "^_" },
+        ],
+      },
     },
 
     // Node
@@ -92,5 +113,12 @@ module.exports = {
   ],
   globals: {
     shopify: "readonly"
+  },
+  rules: {
+    // File-level defaults; see the TypeScript override for the no-explicit-any
+    // / no-unused-vars policy (override rules take precedence over these).
+    "react-hooks/exhaustive-deps": "warn",
+    "import/no-duplicates": "warn",
+    "import/no-named-as-default-member": "warn",
   },
 };

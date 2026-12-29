@@ -9,7 +9,6 @@ import {
 import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
 import prisma from "./db.server";
 //import { BillingInterval } from "@shopify/shopify-api";
-import { BILLING_PLANS } from "./config/billing";
 
 // 🔥 ENV VALIDATION (STRICT)
 const appUrl = process.env.SHOPIFY_APP_URL;

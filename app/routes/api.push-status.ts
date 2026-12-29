@@ -7,7 +7,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const preflight = handlePreflight(request);
   if (preflight) return preflight;
 
-  const { session } = await authenticate.admin(request);
+  const { session: _session } = await authenticate.admin(request);
 
   const url = new URL(request.url);
   const jobId = url.searchParams.get("jobId");

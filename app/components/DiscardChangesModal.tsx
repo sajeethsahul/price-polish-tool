@@ -1,4 +1,3 @@
-import React from "react";
 import { Modal, Text, BlockStack } from "@shopify/polaris";
 import { t } from "../utils/i18n";
 

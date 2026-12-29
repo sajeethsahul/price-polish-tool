@@ -244,12 +244,12 @@ export function FirstPricingUpdateCelebrationModal({
 }
 
 export function NextStepsCalloutCard({
-  onExploreScheduling,
-  onReviewCampaignHistory,
+  _onExploreScheduling,
+  _onReviewCampaignHistory,
   onReviewPricingRules,
 }: {
-  onExploreScheduling: () => void;
-  onReviewCampaignHistory: () => void;
+  _onExploreScheduling?: () => void;
+  _onReviewCampaignHistory?: () => void;
   onReviewPricingRules: () => void;
 }) {
   return (

@@ -39,6 +39,10 @@ export default async function run(page) {
     <span id="eur-comma" class="money">€20,00</span>
     <span id="eur-dotted" class="money">1.200,00 €</span>
     <span id="eur-space" class="money">1 200,00 €</span>
+    <span id="de-whole" class="money">34 €</span>
+    <span id="de-frac" class="money">34,50 €</span>
+    <span id="de-group" class="money">1.234,50 €</span>
+    <span id="de-whole-force" class="money">34 €</span>
     <span id="jpy" class="money">¥2000</span>
     <span id="applied" data-variant-id="applied" class="price">₹337.50</span>
     <span id="applied-stripped" data-variant-id="applied" class="price">₹225.5</span>
@@ -348,6 +352,34 @@ export default async function run(page) {
   // Whole computed result on INR also shows full currency decimals
   // (130 * 1.1 = 143 → "₹143.00", never "₹143").
   await expectPrice("inr-whole", "₹143.00");
+  // (f2) ---- German/European locale formats: comma-decimal + period-grouping
+  // + suffix €, composed WITH currency-precision decimal enforcement ----
+  // Separator detection: formatPriceLikeOriginal decides decSep by comparing
+  // lastComma > lastPeriod in the original token, and — for separator-free
+  // tokens like "34 €" — falls back to inferring the style from the currency
+  // marker's POSITION (suffix → comma/European; prefix → period). Decimal
+  // enforcement supplies the COUNT (2 for EUR, 0 for JPY); the separator
+  // style always comes from the original text. These cases prove the two
+  // rules compose: a whole German original must render 2 decimals with a
+  // comma ("37,40 €"), never a period ("37.40 €") and never stripped.
+  await expectPrice("de-whole", "37,40 €");
+  // Fractional German original keeps its comma decimal in the output.
+  await expectPrice("de-frac", "37,95 €");
+  // Multi-group German thousands: period grouping AND comma decimal must both
+  // survive reformatting (1.234,50 → 1.357,95), never swapped/corrupted.
+  await expectPrice("de-group", "1.357,95 €");
+  // (f3) ---- Interaction: currency-precision enforcement × separator style
+  // on an EXACT whole result. Force an exact-whole output (100 → 110.00) and
+  // confirm the enforced ".00" is rendered with the ORIGINAL's comma style
+  // and suffix position ("110,00 €"), never defaulted to a period decimal.
+  await page.evaluate(() => { document.querySelector("#de-whole-force").textContent = "100 €"; });
+  await expectPrice("de-whole-force", "110,00 €");
+  assert.equal(await page.locator("#de-whole-force").getAttribute("data-polish-base"), "100");
+  // Idempotent across a theme-style stripped re-render: "110" must come back
+  // as "110,00 €" (comma decimals re-enforced), never "110.00 €" or "110".
+  await page.evaluate(() => { document.querySelector("#de-whole-force").textContent = "110"; });
+  await expectPrice("de-whole-force", "110,00 €");
+  assert.equal(await page.locator("#de-whole-force").getAttribute("data-polish-base"), "100");
   // (g) Zero-decimal JPY: never gains ".00". Switch the active currency
   // (read per format call) in the MAIN world and force a recalculation.
   await page.addScriptTag({ content: "window.Shopify.currency.active = 'JPY';" });
@@ -356,7 +388,7 @@ export default async function run(page) {
   await page.evaluate(() => { document.querySelector("#jpy").textContent = "¥2200"; });
   await expectPrice("jpy", "¥2200");
   assert.deepEqual(errors, []);
-  return { passed: true, scenarios: ["collection card", "one-time", "subscription", "prepaid", "second product one-time/preorder", "prefix currencies Fr./kr.", "multi-group thousands", "suffix €/EUR"], note: "Synthetic plan prices and config; not live admin-preview verification. Swiss apostrophe grouping (1'000.00) is out of scope." };
+  return { passed: true, scenarios: ["collection card", "one-time", "subscription", "prepaid", "second product one-time/preorder", "prefix currencies Fr./kr.", "multi-group thousands", "suffix €/EUR", "German comma-decimal + period-grouping + suffix €", "currency-precision × separator-style composition"], note: "Synthetic plan prices and config; not live admin-preview verification. Swiss apostrophe grouping (1'000.00) is out of scope." };
   } finally {
     await new Promise(resolve => server.close(resolve));
   }

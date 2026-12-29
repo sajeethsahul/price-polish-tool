@@ -116,6 +116,11 @@
       "unrecoverable": "Unrecoverable",
       "draft": "Draft",
       "partial": "Partial",
+      "superseded": "Protected",
+      "protectedBadge": "Protected",
+      "protectedDescription": "A more recent price change is active for this product. This revert was skipped to avoid overwriting it.",
+      "partialProtectionNotice": "Partially applied: some items were protected by a newer price change and were intentionally skipped.",
+      "partialFailureNotice": "Some items could not be processed. You can retry from this campaign.",
       "publishing": "Publishing",
       "comingSoon": "Coming Soon",
       "actual": "Actual"

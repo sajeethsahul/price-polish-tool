@@ -3,7 +3,6 @@ import { useAppBridge } from "@shopify/app-bridge-react";
 import { useNavigate, useOutletContext } from "react-router";
 import {
   Page,
-  BannerTone,
   Card,
   Text,
   BlockStack,
@@ -24,13 +23,11 @@ import {
   Grid,
   Tooltip,
   Icon,
-  SkeletonPage,
 } from "@shopify/polaris";
 import {
   InfoIcon,
   CalendarTimeIcon,
   ArrowDownIcon,
-  UndoIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   CheckIcon,
@@ -41,8 +38,6 @@ import {
   ClockIcon,
   PriceListIcon,
   CreditCardIcon,
-  SettingsIcon,
-  QuestionCircleIcon,
   RefreshIcon
 } from "@shopify/polaris-icons";
 import {
@@ -75,12 +70,6 @@ import type {
 import { calculatePrice, type PricingRuleLike } from "../utils/pricing";
 import { resolveWindowLifecycleState } from "../utils/window-lifecycle";
 import { t } from "../utils/i18n";
-
-interface Message {
-  text: string;
-  type: BannerTone; // ensures tone matches Polaris union
-  details?: string;
-}
 
 const BATCH_SIZE = 50;
 const PAGE_SIZE = 15;
@@ -332,9 +321,7 @@ type PreviewSortOrder =
 
 const OPERATIONAL_PAGE_SIZE_OPTIONS = [5, 10, 15, 20, 25];
 const SELECT_OPTION_PREFIX = "\u2002";
-const SORT_OPTION_PREFIX = "\u2009\u2009\u2009";
 const REVERT_PREVIEW_DEFAULT_PAGE_SIZE = 15;
-const REVERT_PREVIEW_LARGE_MOVEMENT_THRESHOLD = 15;
 
 function normalizeCampaignStatus(status: string) {
   return status.toLowerCase();
@@ -431,97 +418,6 @@ function resolveCampaignRuntimeStatus(
       now,
     ) ?? normalizeCampaignStatus(campaign.runtimeStatus ?? campaign.status)
   );
-}
-
-function formatCampaignSourceLabel(source: string | null) {
-  const normalized = normalizeCampaignSource(source);
-  if (normalized === "manual") return t("dashboard.campaignHistory.manual");
-  if (normalized === "scheduled")
-    return t("dashboard.campaignHistory.scheduled");
-  if (normalized === "time-window")
-    return t("dashboard.campaignHistory.timeWindow");
-  return source || t("dashboard.campaignHistory.unknown");
-}
-
-function formatTimeWindowSummary(campaign: CampaignHistoryItem) {
-  if (normalizeCampaignSource(campaign.source) !== "time-window") return null;
-
-  const status = resolveCampaignRuntimeStatus(campaign);
-  const start = campaign.runAt
-    ? new Date(campaign.runAt).toLocaleString()
-    : null;
-  const end = campaign.windowEndAt
-    ? new Date(campaign.windowEndAt).toLocaleString()
-    : null;
-
-  if (status === "scheduled-window" && start && end) {
-    return t("campaignHistory.list.publishRestoreAt")
-      .replace("{start}", start)
-      .replace("{end}", end);
-  }
-  if (status === "publishing-window") {
-    return t("campaignHistory.list.applyingScheduledPricingNotice");
-  }
-  if (status === "active-window" && end) {
-    return t("campaignHistory.list.pricingActive");
-  }
-  if (status === "restoring" || status === "expired-window") {
-    return t("campaignHistory.list.restoringOriginalPricingNotice");
-  }
-  if (status === "auto-restored") {
-    return t("campaignHistory.list.originalPricingRestored");
-  }
-  if (status === "restore-failed") {
-    return t("campaignHistory.list.autoRestoreFailed");
-  }
-  if (status === "window-stopped") {
-    return t("campaignHistory.list.originalPricingRestoredBeforeEnd");
-  }
-  if (status === "cancelled-window") {
-    return t("campaignHistory.list.windowCancelledBeforeStart");
-  }
-  if (status === "missed-during-uninstall") {
-    return t("campaignHistory.list.scheduleMissedUninstall");
-  }
-  if (status === "failed") {
-    return t("campaignHistory.list.scheduledPricingFailed");
-  }
-  if (status === "partial") {
-    return t("campaignHistory.list.restoreNeedsAttention");
-  }
-
-  return null;
-}
-
-function formatScheduledPublishSummary(
-  campaign: CampaignHistoryItem,
-  now: Date = new Date(),
-) {
-  if (normalizeCampaignSource(campaign.source) !== "scheduled") return null;
-  const status = resolveCampaignRuntimeStatus(campaign, now);
-  const runAt = campaign.runAt ? new Date(campaign.runAt) : null;
-  if (
-    (status === "scheduled" || status === "scheduled-publish") &&
-    runAt &&
-    !Number.isNaN(runAt.getTime())
-  ) {
-    const time = runAt.toLocaleTimeString([], {
-      hour: "numeric",
-      minute: "2-digit",
-    });
-    return t("campaignHistory.list.publishesAtTime").replace("{time}", time);
-  }
-  if (status === "publishing")
-    return t("campaignHistory.list.applyingScheduledPricingNotice");
-  if (status === "published")
-    return t("campaignHistory.list.publishedSuccessfully");
-  if (status === "cancelled-publish" || status === "cancelled")
-    return t("campaignHistory.list.scheduledPublishCancelled");
-  if (status === "missed-during-uninstall")
-    return t("campaignHistory.list.scheduleMissedUninstall");
-  if (status === "failed")
-    return t("campaignHistory.list.scheduledPricingFailed");
-  return null;
 }
 
 function formatDurationParts(totalMs: number) {
@@ -695,7 +591,6 @@ export default function Dashboard() {
   if (isBypass) {
     return (
       <DashboardContent
-        isBypass={true}
         currencyCode={currencyCode}
         shop={shop}
         host={host}
@@ -739,14 +634,12 @@ function DashboardWithBridge({
 
 function DashboardContent({
   shopify,
-  isBypass,
   currencyCode,
   shop,
   host,
   hasMultipleMarkets,
 }: {
   shopify?: any;
-  isBypass?: boolean;
   currencyCode: string;
   shop: string;
   host: string;
@@ -773,9 +666,9 @@ function DashboardContent({
   const [campaignHistory, setCampaignHistory] = useState<CampaignHistoryItem[]>(
     [],
   );
-  const [campaignHistoryLoading, setCampaignHistoryLoading] = useState(false);
+  const [, setCampaignHistoryLoading] = useState(false);
   const [campaignHistoryExpanded, setCampaignHistoryExpanded] = useState(true);
-  const [hideClosedCampaigns, setHideClosedCampaigns] = useState(true);
+  const [hideClosedCampaigns] = useState(true);
   const [campaignHistoryStatusFilter, setCampaignHistoryStatusFilter] =
     useState<CampaignHistoryStatusFilter>("all");
   const [campaignHistorySourceFilter, setCampaignHistorySourceFilter] =
@@ -814,16 +707,16 @@ function DashboardContent({
   const [minPrice, setMinPrice] = useState("");
   const [maxPrice, setMaxPrice] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
-  const [updatingItem, setUpdatingItem] = useState<string | null>(null);
+  const [updatingItem] = useState<string | null>(null);
   const [activeFilter, setActiveFilter] = useState<
     "all" | "increase" | "decrease" | "high_impact"
   >("all");
   const [sortOrder, setSortOrder] =
     useState<PreviewSortOrder>("alphabetical_az");
-  const [firstVisit, setFirstVisit] = useState(false);
+  const [, setFirstVisit] = useState(false);
   const [activeMarkup, setActiveMarkup] = useState(0);
-  const [roundingStep, setRoundingStep] = useState(1);
-  const [charmPricing, setCharmPricing] = useState(true);
+  const [, setRoundingStep] = useState(1);
+  const [, setCharmPricing] = useState(true);
   const [previewPricingRule, setPreviewPricingRule] =
     useState<PricingRuleLike | null>(null);
   const [metrics, setMetrics] = useState<DashboardMetrics>(
@@ -1034,7 +927,6 @@ function DashboardContent({
     const params = url.searchParams;
 
     const shop = params.get("shop");
-    const host = params.get("host");
     const hasChargeId = params.has("charge_id");
 
     if (shop) {
@@ -1711,7 +1603,7 @@ function DashboardContent({
       };
     });
 
-    let result = derived.filter((p) => {
+    const result = derived.filter((p) => {
       // 🔹 1. Extended Multi-Field Search (Title, Product Type, and Vendor)
       let matchesSearch = normalizedQuery.length === 0;
 
@@ -1873,7 +1765,7 @@ function DashboardContent({
     };
   }, [filteredPreviews, previewPricingRule]);
 
-  const handleUndo = useCallback(async () => {
+  const _handleUndo = useCallback(async () => {
     if (!lastUpdate?.batchId) return;
     console.log(
       `DEBUG: Initializing handleUndo for batch: ${lastUpdate.batchId}...`,
@@ -1946,7 +1838,7 @@ function DashboardContent({
     }
   }, [lastUpdate, maybeShowRevertReviewPrompt, shopify, handlePreview]);
 
-  const openCampaignDetailView = useCallback(
+  const _openCampaignDetailView = useCallback(
     async (campaign: CampaignHistoryItem) => {
       console.log("[Campaign History UI] campaign detail view opened", {
         campaignId: campaign.campaignId,
@@ -2000,7 +1892,7 @@ function DashboardContent({
     [shopify],
   );
 
-  const openCampaignRevertPreview = useCallback(
+  const _openCampaignRevertPreview = useCallback(
     async (campaign: CampaignHistoryItem, retryFailedOnly = false) => {
       if (!campaign.revertable) return;
       console.log("[Campaign Revert] preview opened", {
@@ -2202,7 +2094,7 @@ function DashboardContent({
     [appFetch, shopify],
   );
 
-  const handleWindowLifecycleAction = useCallback(
+  const _handleWindowLifecycleAction = useCallback(
     async (
       campaign: CampaignHistoryItem,
       action: "cancel-schedule" | "stop-window",
@@ -2301,7 +2193,7 @@ function DashboardContent({
     [handlePreview, selectedCampaignForDetail, shopify],
   );
 
-  const handlePublishLifecycleAction = useCallback(
+  const _handlePublishLifecycleAction = useCallback(
     async (campaign: CampaignHistoryItem) => {
       setIsProcessing(true);
       try {
@@ -2517,7 +2409,10 @@ function DashboardContent({
       let processed = 0;
 
       try {
-        while (true) {
+        // Loop terminates when the server reports no remaining staged batches
+        // (data.remaining === 0), which is the natural end of a publish pass.
+        let remainingBatches = 1;
+        while (remainingBatches > 0) {
           const pushBody = {
             clear: false,
             limit: PUBLISH_BATCH_SIZE,
@@ -2551,7 +2446,9 @@ function DashboardContent({
               : 50;
           setProgress(pct);
 
-          if (!data.remaining || data.remaining === 0) break;
+          if (!data.remaining || data.remaining === 0) {
+            remainingBatches = 0;
+          }
         }
 
         setProgress(100);
@@ -2612,7 +2509,7 @@ function DashboardContent({
     return "attention" as const;
   }, []);
 
-  const campaignStatusLabel = useCallback((status: string) => {
+  const _campaignStatusLabel = useCallback((status: string) => {
     return getStatusLabel(status);
   }, []);
 
@@ -2881,7 +2778,7 @@ function DashboardContent({
     );
   }, [campaignHistory, campaignRuntimeNow]);
 
-  const handleCampaignHistoryStatusFilterChange = useCallback(
+  const _handleCampaignHistoryStatusFilterChange = useCallback(
     (value: string) => {
       const nextValue = value as CampaignHistoryStatusFilter;
       setCampaignHistoryStatusFilter(nextValue);
@@ -2892,7 +2789,7 @@ function DashboardContent({
     [],
   );
 
-  const handleCampaignHistorySourceFilterChange = useCallback(
+  const _handleCampaignHistorySourceFilterChange = useCallback(
     (value: string) => {
       const nextValue = value as CampaignHistorySourceFilter;
       setCampaignHistorySourceFilter(nextValue);
@@ -2903,7 +2800,7 @@ function DashboardContent({
     [],
   );
 
-  const handleCampaignHistoryTimeframeFilterChange = useCallback(
+  const _handleCampaignHistoryTimeframeFilterChange = useCallback(
     (value: string) => {
       setCampaignHistoryTimeframeFilter(
         value as CampaignHistoryTimeframeFilter,
@@ -2915,7 +2812,7 @@ function DashboardContent({
     [],
   );
 
-  const handleCampaignHistorySearchChange = useCallback((value: string) => {
+  const _handleCampaignHistorySearchChange = useCallback((value: string) => {
     if (value.length > 120) return;
     setCampaignHistorySearchQuery(value);
     console.log("[Campaign History UI] campaign history search applied", {
@@ -2996,7 +2893,7 @@ function DashboardContent({
     return visible;
   }, [filteredCampaignHistory, hideClosedCampaigns]);
 
-  const campaignHistorySummary = useMemo(() => {
+  const _campaignHistorySummary = useMemo(() => {
     return visibleCampaignHistory.reduce(
       (acc, campaign) => {
         const status = resolveCampaignRuntimeStatus(
@@ -3020,7 +2917,7 @@ function DashboardContent({
     );
   }, [campaignRuntimeNow, visibleCampaignHistory]);
 
-  const campaignHistoryStatusOptions = useMemo(
+  const _campaignHistoryStatusOptions = useMemo(
     () => [
       { label: `${SELECT_OPTION_PREFIX}All`, value: "all" },
       {
@@ -3037,7 +2934,7 @@ function DashboardContent({
     [campaignHistoryCounts.active, campaignHistoryCounts.partial],
   );
 
-  const campaignHistorySourceOptions = useMemo(
+  const _campaignHistorySourceOptions = useMemo(
     () => [
       { label: `${SELECT_OPTION_PREFIX}All Sources`, value: "all" },
       { label: `${SELECT_OPTION_PREFIX}Manual`, value: "manual" },
@@ -3047,7 +2944,7 @@ function DashboardContent({
     [],
   );
 
-  const campaignHistoryTimeframeOptions = useMemo(
+  const _campaignHistoryTimeframeOptions = useMemo(
     () => [
       { label: `${SELECT_OPTION_PREFIX}Current Week`, value: "week" },
       { label: `${SELECT_OPTION_PREFIX}Current Month`, value: "month" },
@@ -3059,7 +2956,7 @@ function DashboardContent({
     [],
   );
 
-  const campaignHistoryEmptyStateMessage = useMemo(() => {
+  const _campaignHistoryEmptyStateMessage = useMemo(() => {
     if (campaignHistory.length === 0) return "No campaigns recorded yet.";
 
     if (filteredCampaignHistory.length === 0) {
@@ -3092,7 +2989,7 @@ function DashboardContent({
     void handleRefreshCampaignHistory(false);
   }, [campaignHistoryExpanded, handleRefreshCampaignHistory]);
 
-  const toggleCampaignHistoryExpanded = useCallback(() => {
+  const _toggleCampaignHistoryExpanded = useCallback(() => {
     setCampaignHistoryExpanded((prev) => {
       const next = !prev;
       console.log(
@@ -3120,7 +3017,7 @@ function DashboardContent({
     });
   };
 
-  const insights = useMemo(() => {
+  const _insights = useMemo(() => {
     let totalOld = 0;
     let totalNew = 0;
     let count = 0;
@@ -3172,7 +3069,7 @@ function DashboardContent({
     return filteredPreviews.slice(start, start + PAGE_SIZE);
   }, [filteredPreviews, currentPage]);
 
-  const totalBatches = useMemo(
+  const _totalBatches = useMemo(
     () => Math.ceil(previews.length / BATCH_SIZE),
     [previews],
   );

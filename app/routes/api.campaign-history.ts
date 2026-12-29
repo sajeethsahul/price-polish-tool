@@ -3,8 +3,6 @@ import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
 import { resolveWindowLifecycleState } from "../utils/window-lifecycle";
 
-const SELECT_OPTION_PREFIX = "\u2002";
-
 type CampaignHistoryItem = {
   campaignId: string;
   title: string;
@@ -19,6 +17,7 @@ type CampaignHistoryItem = {
   unrecoverableReason: string | null;
   revertedCount: number;
   failedCount: number;
+  supersededCount: number;
   unrecoverableCount: number;
   totalTrackedCount: number;
   runtimeStatus: string;
@@ -201,6 +200,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
     const failedCountByCampaign = new Map<string, number>();
     const unrevertedCountByCampaign = new Map<string, number>();
     const unrecoverableCountByCampaign = new Map<string, number>();
+    const supersededCountByCampaign = new Map<string, number>();
     for (const row of historyRows) {
       if (!row.campaignId) continue;
       if (!latestBatchByCampaign.has(row.campaignId)) {
@@ -222,7 +222,18 @@ export async function loader({ request }: LoaderFunctionArgs) {
           (failedCountByCampaign.get(row.campaignId) ?? 0) + 1
         );
       }
-      if (row.revertStatus !== "reverted") {
+      // Superseded rows are NOT unreverted-retryable: a protected row must
+      // never be eligible for retry (that would bypass Task 2's ownership
+      // guard), so they are excluded from the unreverted count used to
+      // compute revertable and are surfaced as their own count.
+      const isSuperseded = row.revertStatus === "superseded";
+      if (isSuperseded) {
+        supersededCountByCampaign.set(
+          row.campaignId,
+          (supersededCountByCampaign.get(row.campaignId) ?? 0) + 1
+        );
+      }
+      if (row.revertStatus !== "reverted" && !isSuperseded) {
         unrevertedCountByCampaign.set(
           row.campaignId,
           (unrevertedCountByCampaign.get(row.campaignId) ?? 0) + 1
@@ -307,6 +318,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       let revertedCount = revertedCountByCampaign.get(campaign.id) ?? 0;
       let failedCount = failedCountByCampaign.get(campaign.id) ?? 0;
       const unrevertedCount = unrevertedCountByCampaign.get(campaign.id) ?? 0;
+      const supersededCount = supersededCountByCampaign.get(campaign.id) ?? 0;
       let unrecoverableCount = unrecoverableCountByCampaign.get(campaign.id) ?? 0;
       const retryableCount = Math.max(0, unrevertedCount - unrecoverableCount);
       let effectiveStatus =
@@ -363,6 +375,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
         unrecoverableReason: surfacedReason,
         revertedCount,
         failedCount,
+        supersededCount,
         unrecoverableCount,
         totalTrackedCount,
         scheduledJobStatus,
